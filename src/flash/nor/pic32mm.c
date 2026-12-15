@@ -624,7 +624,7 @@ static int pic32mm_write_using_loader(struct flash_bank *bank, const uint8_t *bu
 		if (offset_in_row)
 			memset(multi_row_buffer, 0xFF, offset_in_row);
 		
-		uint32_t loadable_bytes = min(count, buffer_size - offset_in_row);	//Number of bytes from the source buffer that could fit into the row buffer
+		uint32_t loadable_bytes = MIN(count, buffer_size - offset_in_row);	//Number of bytes from the source buffer that could fit into the row buffer
 		uint32_t programmable_bytes = loadable_bytes + offset_in_row;		//Number of bytes that should be programmed, including pre-padding. Never exceeds buffer_size.
 		memcpy(multi_row_buffer + offset_in_row, buffer, loadable_bytes);
 		
@@ -730,7 +730,7 @@ static int pic32mm_write(struct flash_bank *bank, const uint8_t *buffer, uint32_
 		if (offset_in_row)
 			memset(pair.bytes, 0xFF, offset_in_row);
 		
-		uint32_t loadable_bytes = min(count, sizeof(pair) - offset_in_row);	//Number of bytes from the source buffer that could fit into the row buffer
+		uint32_t loadable_bytes = MIN(count, sizeof(pair) - offset_in_row);	//Number of bytes from the source buffer that could fit into the row buffer
 		uint32_t programmable_bytes = loadable_bytes + offset_in_row;		//Number of bytes that should be programmed, including pre-padding. Never exceeds buffer_size.
 		memcpy(pair.bytes + offset_in_row, buffer, loadable_bytes);
 		

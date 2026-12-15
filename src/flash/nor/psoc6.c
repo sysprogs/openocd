@@ -980,7 +980,7 @@ COMMAND_HANDLER(psoc6_handle_reset_to_entry)
 	if (CMD_ARGC < 1)
 		return ERROR_COMMAND_SYNTAX_ERROR;
     
-    unsigned long long addr = 0;
+    target_addr_t addr = 0;
     COMMAND_PARSE_ADDRESS(CMD_ARGV[0], addr);
 
 	struct target *target = get_current_target(CMD_CTX);

@@ -3653,6 +3653,8 @@ COMMAND_HANDLER(handle_mbatch_command)
 	*/
     
     struct target *target = get_current_target(CMD_CTX);
+    /* Preserve the Win32 status codes used by mbatch clients. */
+    enum { MBATCH_BAD_ARGUMENTS = -160, MBATCH_INSUFFICIENT_BUFFER = -122 };
     command_print_sameline(cmd, "mbatch(%s):", CMD_ARGV[0]);
     
     for (int i = 1; i < CMD_ARGC; i++)
@@ -3666,7 +3668,7 @@ COMMAND_HANDLER(handle_mbatch_command)
         uint64_t args[3] = { 0, };	//address, size, count
         
         if (!p)
-            status = -ERROR_BAD_ARGUMENTS;
+            status = MBATCH_BAD_ARGUMENTS;
         
         for (int j = 0; j < sizeof(args) / sizeof(args[0]); j++)
         {
@@ -3676,9 +3678,9 @@ COMMAND_HANDLER(handle_mbatch_command)
                 char *end = NULL;
                 args[j] = strtoull(p, &end, 0);
                 if (end == p || !end)
-                    status = -ERROR_BAD_ARGUMENTS;
+                    status = MBATCH_BAD_ARGUMENTS;
                 else if (*end != ':' && *end != 0)
-                    status = -ERROR_BAD_ARGUMENTS;
+                    status = MBATCH_BAD_ARGUMENTS;
                 
                 p = end;
             }
@@ -3693,12 +3695,12 @@ COMMAND_HANDLER(handle_mbatch_command)
             if (pCmd[0] == 'w')
             {
                 if (!p)
-                    status = -ERROR_BAD_ARGUMENTS;
+                    status = MBATCH_BAD_ARGUMENTS;
                 else
                 {
                     int done = unhexify(data, p + 1, args[1] * args[2]);
                     if (done != (args[1] * args[2]))
-                        status = -ERROR_INSUFFICIENT_BUFFER;
+                        status = MBATCH_INSUFFICIENT_BUFFER;
                     else
 						status = target_write_memory(target, args[0], args[1], args[2], data);
                 }
@@ -3709,7 +3711,7 @@ COMMAND_HANDLER(handle_mbatch_command)
                 printData = true;
 			}
             else
-                status = -ERROR_BAD_ARGUMENTS;
+                status = MBATCH_BAD_ARGUMENTS;
         }
         
         command_print_sameline(cmd, " %d", status);

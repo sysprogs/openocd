@@ -4,6 +4,7 @@ include_directories(drivers drivers/libjaylink)
 
 CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/drivers/minidriver_imp.h ${CMAKE_CURRENT_BINARY_DIR}/minidriver_imp.h)
 
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
 SET(JAYLINK_VERSION_PACKAGE_MAJOR 0)
 SET(JAYLINK_VERSION_PACKAGE_MINOR 1)
 SET(JAYLINK_VERSION_PACKAGE_MICRO 0)
@@ -15,6 +16,7 @@ set(JAYLINK_VERSION_LIBRARY_AGE 0)
 set(JAYLINK_VERSION_LIB "{$JAYLINK_VERSION_LIB_CURRENT}:{$JAYLINK_VERSION_LIB_REVISION}:{$JAYLINK_VERSION_LIB_AGE}")
 
 CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/drivers/libjaylink/libjaylink/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/jlink/version.h)
+endif()
 
 add_library(ocdhla STATIC ../${HLA_MULTICORE_PREFIX}/jtag/hla/hla_transport.c ../${HLA_MULTICORE_PREFIX}/jtag/hla/hla_interface.c ../${HLA_MULTICORE_PREFIX}/jtag/hla/hla_layout.c)
 
@@ -47,6 +49,11 @@ add_library(ocdjtagdrivers STATIC
 	drivers/xds110.c
 	drivers/libusb_helper.c)
 	
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(ocdjlink STATIC drivers/jlink.c)
+    target_link_libraries(ocdjlink PUBLIC jaylink)
+    target_link_libraries(ocdusbblaster PUBLIC usb-1.0)
+else()
 add_library(ocdjlink STATIC
 	drivers/jlink.c
 	drivers/libjaylink/libjaylink/buffer.c
@@ -75,10 +82,11 @@ add_library(ocdjlink STATIC
 target_include_directories(ocdjlink PRIVATE ../..)
 target_compile_definitions(ocdjlink PRIVATE HAVE_LIBUSB)
 	
-add_library(jtag STATIC adapter.c core.c interface.c interfaces.c tcl.c commands.c swim.c)
-
 SET_TARGET_PROPERTIES(ocdjlink PROPERTIES COMPILE_FLAGS -I${CMAKE_CURRENT_BINARY_DIR}/jlink)
 
 target_link_libraries(ocdjlink PUBLIC libusb1)
-target_link_libraries(ocdjtagdrivers PUBLIC libusb0 libusb1 ftd2xx hidapi)
-target_link_libraries(ocdusbblaster PUBLIC libusb1)
+    target_link_libraries(ocdusbblaster PUBLIC libusb1)
+endif()
+
+add_library(jtag STATIC adapter.c core.c interface.c interfaces.c tcl.c commands.c swim.c)
+target_link_libraries(ocdjtagdrivers PUBLIC ${USB_LIBRARIES})
