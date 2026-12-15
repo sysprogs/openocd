@@ -18,6 +18,7 @@
 #include <jtag/interface.h>
 #include <transport/transport.h>
 #include "bitbang.h"
+#include "linuxgpiod.h"
 
 /*
  * In case of libgpiod v1, use as much as possible API from v2 plus
@@ -297,19 +298,17 @@ static int last_swdio;
 static bool last_stored;
 static bool swdio_input;
 
-static const struct adapter_gpio_config *adapter_gpio_config;
-
 /* Helper to get/set a single line */
 static int linuxgpiod_line_get_value(enum adapter_gpio_config_index idx)
 {
 	return gpiod_line_request_get_value(gpiod_line_req[idx],
-				adapter_gpio_config[idx].gpio_num);
+				adapter_gpio_get_config()[idx].gpio_num);
 }
 
 static int linuxgpiod_line_set_value(enum adapter_gpio_config_index idx, int value)
 {
 	return gpiod_line_request_set_value(gpiod_line_req[idx],
-				adapter_gpio_config[idx].gpio_num,
+				adapter_gpio_get_config()[idx].gpio_num,
 				value);
 }
 
@@ -321,6 +320,7 @@ static int linuxgpiod_line_set_value(enum adapter_gpio_config_index idx, int val
  */
 static bool is_gpio_config_valid(enum adapter_gpio_config_index idx)
 {
+	const struct adapter_gpio_config *adapter_gpio_config = adapter_gpio_get_config();
 	return adapter_gpio_config[idx].chip_num < 1000
 		&& adapter_gpio_config[idx].gpio_num < 10000;
 }
@@ -404,6 +404,7 @@ static int linuxgpiod_swdio_read(void)
 static void linuxgpiod_swdio_drive(bool is_output)
 {
 	int retval;
+	const struct adapter_gpio_config *adapter_gpio_config = adapter_gpio_get_config();
 
 	if (is_output) {
 		if (gpiod_line_req[ADAPTER_GPIO_IDX_SWDIO_DIR]) {
@@ -513,7 +514,7 @@ static const struct bitbang_interface linuxgpiod_bitbang = {
  *
  * (1) assert or (0) deassert reset lines
  */
-static int linuxgpiod_reset(int trst, int srst)
+int linuxgpiod_reset(int trst, int srst)
 {
 	int retval1 = 0, retval2 = 0;
 
@@ -580,7 +581,7 @@ static inline void helper_release(enum adapter_gpio_config_index idx)
 	}
 }
 
-static int linuxgpiod_quit(void)
+int linuxgpiod_quit(void)
 {
 	LOG_DEBUG("linuxgpiod_quit");
 	for (int i = 0; i < ADAPTER_GPIO_IDX_NUM; ++i)
@@ -589,11 +590,12 @@ static int linuxgpiod_quit(void)
 	return ERROR_OK;
 }
 
-static int helper_get_line(enum adapter_gpio_config_index idx)
+int linuxgpiod_helper_get_line(enum adapter_gpio_config_index idx)
 {
 	struct gpiod_request_config *req_cfg = NULL;
 	char chip_path[24];
 	int rv = 0;
+	const struct adapter_gpio_config *adapter_gpio_config = adapter_gpio_get_config();
 
 	if (!is_gpio_config_valid(idx))
 		return ERROR_OK;
@@ -700,12 +702,17 @@ static int linuxgpiod_init(void)
 	LOG_INFO("Linux GPIOD JTAG/SWD bitbang driver");
 
 	bitbang_interface = &linuxgpiod_bitbang;
-	adapter_gpio_config = adapter_gpio_get_config();
+	const struct adapter_gpio_config *adapter_gpio_config = adapter_gpio_get_config();
 
 	/*
 	 * Configure JTAG/SWD signals. Default directions and initial states are handled
 	 * by adapter.c and "adapter gpio" command.
 	 */
+
+	/* Initialize SRST first to avoid signal conflict in
+	 * connect_assert_srst mode */
+	if (linuxgpiod_helper_get_line(ADAPTER_GPIO_IDX_SRST) != ERROR_OK)
+		goto out_error;
 
 	if (transport_is_jtag()) {
 		if (!linuxgpiod_jtag_mode_possible()) {
@@ -713,11 +720,11 @@ static int linuxgpiod_init(void)
 			goto out_error;
 		}
 
-		if (helper_get_line(ADAPTER_GPIO_IDX_TDO) != ERROR_OK
-				|| helper_get_line(ADAPTER_GPIO_IDX_TDI) != ERROR_OK
-				|| helper_get_line(ADAPTER_GPIO_IDX_TCK) != ERROR_OK
-				|| helper_get_line(ADAPTER_GPIO_IDX_TMS) != ERROR_OK
-				|| helper_get_line(ADAPTER_GPIO_IDX_TRST) != ERROR_OK)
+		if (linuxgpiod_helper_get_line(ADAPTER_GPIO_IDX_TDO) != ERROR_OK
+				|| linuxgpiod_helper_get_line(ADAPTER_GPIO_IDX_TDI) != ERROR_OK
+				|| linuxgpiod_helper_get_line(ADAPTER_GPIO_IDX_TCK) != ERROR_OK
+				|| linuxgpiod_helper_get_line(ADAPTER_GPIO_IDX_TMS) != ERROR_OK
+				|| linuxgpiod_helper_get_line(ADAPTER_GPIO_IDX_TRST) != ERROR_OK)
 			goto out_error;
 	}
 
@@ -735,21 +742,20 @@ static int linuxgpiod_init(void)
 		 * configured to send the swdio signal from the target to the GPIO.
 		 */
 		if (adapter_gpio_config[ADAPTER_GPIO_IDX_SWDIO].init_state == ADAPTER_GPIO_INIT_STATE_INPUT) {
-			retval1 = helper_get_line(ADAPTER_GPIO_IDX_SWDIO);
-			retval2 = helper_get_line(ADAPTER_GPIO_IDX_SWDIO_DIR);
+			retval1 = linuxgpiod_helper_get_line(ADAPTER_GPIO_IDX_SWDIO);
+			retval2 = linuxgpiod_helper_get_line(ADAPTER_GPIO_IDX_SWDIO_DIR);
 		} else {
-			retval1 = helper_get_line(ADAPTER_GPIO_IDX_SWDIO_DIR);
-			retval2 = helper_get_line(ADAPTER_GPIO_IDX_SWDIO);
+			retval1 = linuxgpiod_helper_get_line(ADAPTER_GPIO_IDX_SWDIO_DIR);
+			retval2 = linuxgpiod_helper_get_line(ADAPTER_GPIO_IDX_SWDIO);
 		}
 		if (retval1 != ERROR_OK || retval2 != ERROR_OK)
 			goto out_error;
 
-		if (helper_get_line(ADAPTER_GPIO_IDX_SWCLK) != ERROR_OK)
+		if (linuxgpiod_helper_get_line(ADAPTER_GPIO_IDX_SWCLK) != ERROR_OK)
 			goto out_error;
 	}
 
-	if (helper_get_line(ADAPTER_GPIO_IDX_SRST) != ERROR_OK
-			|| helper_get_line(ADAPTER_GPIO_IDX_LED) != ERROR_OK)
+	if (linuxgpiod_helper_get_line(ADAPTER_GPIO_IDX_LED) != ERROR_OK)
 		goto out_error;
 
 	return ERROR_OK;

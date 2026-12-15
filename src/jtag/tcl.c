@@ -38,7 +38,7 @@
 
 /**
  * @file
- * Holds support for accessing JTAG-specific mechanisms from TCl scripts.
+ * Holds support for accessing JTAG-specific mechanisms from Tcl scripts.
  */
 
 static const struct nvp nvp_jtag_tap_event[] = {
@@ -130,7 +130,7 @@ COMMAND_HANDLER(handle_jtag_command_drscan)
 	if (CMD_ARGC > 3 && !strcmp("-endstate", CMD_ARGV[CMD_ARGC - 2])) {
 		const char *state_name = CMD_ARGV[CMD_ARGC - 1];
 		endstate = tap_state_by_name(state_name);
-		if (endstate < 0) {
+		if (endstate == TAP_INVALID) {
 			command_print(CMD, "endstate: %s invalid", state_name);
 			return ERROR_COMMAND_ARGUMENT_INVALID;
 		}
@@ -176,14 +176,14 @@ fail:
 
 COMMAND_HANDLER(handle_jtag_command_pathmove)
 {
-	enum tap_state states[8];
-
-	if (CMD_ARGC < 1 || CMD_ARGC > ARRAY_SIZE(states))
+	if (CMD_ARGC < 1)
 		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	enum tap_state states[CMD_ARGC];
 
 	for (unsigned int i = 0; i < CMD_ARGC; i++) {
 		states[i] = tap_state_by_name(CMD_ARGV[i]);
-		if (states[i] < 0) {
+		if (states[i] == TAP_INVALID) {
 			command_print(CMD, "endstate: %s invalid", CMD_ARGV[i]);
 			return ERROR_COMMAND_ARGUMENT_INVALID;
 		}
@@ -719,7 +719,7 @@ static const struct command_registration jtag_subcommand_handlers[] = {
 			"and appends it to the scan chain.",
 		.usage = "basename tap_type '-irlen' count "
 			"['-enable'|'-disable'] "
-			"['-expected_id' number] "
+			"['-expected-id' number] "
 			"['-ignore-version'] "
 			"['-ignore-bypass'] "
 			"['-ircapture' number] "
@@ -881,13 +881,13 @@ COMMAND_HANDLER(handle_jtag_rclk_command)
 			return retval;
 	}
 
-	int cur_khz = adapter_get_speed_khz();
+	unsigned int cur_khz = adapter_get_speed_khz();
 	retval = adapter_get_speed_readable(&cur_khz);
 	if (retval != ERROR_OK)
 		return retval;
 
 	if (cur_khz)
-		command_print(CMD, "RCLK not supported - fallback to %d kHz", cur_khz);
+		command_print(CMD, "RCLK not supported - fallback to %u kHz", cur_khz);
 	else
 		command_print(CMD, "RCLK - adaptive");
 

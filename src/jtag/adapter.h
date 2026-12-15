@@ -92,6 +92,9 @@ bool is_adapter_initialized(void);
 /** @returns USB location string set with command 'adapter usb location' */
 const char *adapter_usb_get_location(void);
 
+/** @returns USB product name set with command 'adapter usb product_name' */
+const char *adapter_usb_get_product_name(void);
+
 /** @returns true if USB location string is "<dev_bus>-<port_path[0]>[.<port_path[1]>[...]]" */
 bool adapter_usb_location_equal(uint8_t dev_bus, uint8_t *port_path, size_t path_len);
 
@@ -101,16 +104,21 @@ const uint16_t *adapter_usb_get_vids(void);
 const uint16_t *adapter_usb_get_pids(void);
 
 /** @returns The current adapter speed setting. */
-int adapter_get_speed(int *speed);
+int adapter_get_speed(unsigned int *speed);
 
 /**
- * Given a @a speed setting, use the interface @c speed_div callback to
- * adjust the setting.
- * @param speed The speed setting to convert back to readable kHz.
+ * Retrieve the real adapter speed or the last set speed in kHz
+ *
+ * If the adapter driver supports the interface @c get_real_speed method
+ * use it to get the real speed or convert is from adapter specific value.
+ * Otherwise just fall back to adapter_get_speed_khz() and return
+ * the last configured speed
+ *
+ * @param out_speed_khz the adapter speed output in kHz
  * @returns ERROR_OK if the interface has not been initialized or on success;
- *  otherwise, the error code produced by the @c speed_div callback.
+ *  otherwise, the error code produced by the @c get_real_speed method.
  */
-int adapter_get_speed_readable(int *speed);
+int adapter_get_speed_readable(unsigned int *out_speed_khz);
 
 /**
  * Attempt to enable RTCK/RCLK. If that fails, fallback to the
@@ -118,7 +126,10 @@ int adapter_get_speed_readable(int *speed);
  */
 int adapter_config_rclk(unsigned int fallback_speed_khz);
 
-/** Retrieves the clock speed of the adapter in kHz. */
+/**
+ * Retrieve the clock speed of the adapter in kHz
+ * @returns the last configured speed, not the real speed used in the adapter
+ */
 unsigned int adapter_get_speed_khz(void);
 
 /** Retrieves the serial number set with command 'adapter serial' */

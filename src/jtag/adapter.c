@@ -21,7 +21,7 @@
 
 /**
  * @file
- * Holds support for configuring debug adapters from TCl scripts.
+ * Holds support for configuring debug adapters from Tcl scripts.
  */
 
 struct adapter_driver *adapter_driver;
@@ -45,6 +45,7 @@ static struct {
 	// vid = pid = 0 marks the end of the list.
 	uint16_t usb_vids[MAX_USB_IDS + 1];
 	uint16_t usb_pids[MAX_USB_IDS + 1];
+	char *product_name;
 	char *serial;
 	enum adapter_clk_mode clock_mode;
 	int speed_khz;
@@ -74,6 +75,7 @@ static const struct gpio_map {
 };
 
 static int adapter_config_khz(unsigned int khz);
+static int adapter_set_speed(unsigned int adapter_specific);
 
 bool is_adapter_initialized(void)
 {
@@ -91,6 +93,10 @@ static void sync_adapter_reset_with_gpios(void)
 		adapter_config.gpios[ADAPTER_GPIO_IDX_SRST].drive = ADAPTER_GPIO_DRIVE_MODE_PUSH_PULL;
 	else
 		adapter_config.gpios[ADAPTER_GPIO_IDX_SRST].drive = ADAPTER_GPIO_DRIVE_MODE_OPEN_DRAIN;
+	if ((cfg & RESET_CNCT_UNDER_SRST) && (cfg & RESET_SRST_NO_GATING))
+		adapter_config.gpios[ADAPTER_GPIO_IDX_SRST].init_state = ADAPTER_GPIO_INIT_STATE_ACTIVE;
+	else
+		adapter_config.gpios[ADAPTER_GPIO_IDX_SRST].init_state = ADAPTER_GPIO_INIT_STATE_INACTIVE;
 	if (cfg & RESET_TRST_OPEN_DRAIN)
 		adapter_config.gpios[ADAPTER_GPIO_IDX_TRST].drive = ADAPTER_GPIO_DRIVE_MODE_OPEN_DRAIN;
 	else
@@ -144,7 +150,7 @@ int adapter_init(struct command_context *cmd_ctx)
 
 	/* If the adapter supports configurable speed but the speed is not configured,
 	 * provide a hint to the user. */
-	if (adapter_driver->speed && adapter_config.clock_mode == CLOCK_MODE_UNSELECTED) {
+	if (adapter_driver->set_speed && adapter_config.clock_mode == CLOCK_MODE_UNSELECTED) {
 		LOG_WARNING("An adapter speed is not selected in the init scripts."
 			" OpenOCD will try to run the adapter at very low speed (%d kHz).",
 			DEFAULT_CLOCK_SPEED_KHZ);
@@ -160,33 +166,37 @@ int adapter_init(struct command_context *cmd_ctx)
 		return retval;
 	adapter_config.adapter_initialized = true;
 
-	if (!adapter_driver->speed) {
+	if (!adapter_driver->set_speed) {
 		LOG_INFO("Note: The adapter \"%s\" doesn't support configurable speed", adapter_driver->name);
 		return ERROR_OK;
 	}
 
-	int requested_khz = adapter_get_speed_khz();
-	int actual_khz = requested_khz;
-	int speed_var = 0;
-	retval = adapter_get_speed(&speed_var);
+	unsigned int requested_khz = adapter_get_speed_khz();
+	unsigned int actual_khz = requested_khz;
+	unsigned int adapter_specific_speed = 0;
+	retval = adapter_get_speed(&adapter_specific_speed);
 	if (retval != ERROR_OK)
 		return retval;
-	retval = adapter_driver->speed(speed_var);
+
+	retval = adapter_set_speed(adapter_specific_speed);
 	if (retval != ERROR_OK)
 		return retval;
+
 	retval = adapter_get_speed_readable(&actual_khz);
-	if (retval != ERROR_OK)
-		LOG_INFO("adapter-specific clock speed value %d", speed_var);
-	else if (actual_khz) {
+	if (retval != ERROR_OK) {
+		LOG_INFO("adapter-specific clock speed value %u", adapter_specific_speed);
+	} else if (actual_khz) {
 		/* Adaptive clocking -- JTAG-specific */
 		if ((adapter_config.clock_mode == CLOCK_MODE_RCLK)
 				|| ((adapter_config.clock_mode == CLOCK_MODE_KHZ) && !requested_khz)) {
-			LOG_INFO("RCLK (adaptive clock speed) not supported - fallback to %d kHz"
+			LOG_INFO("RCLK (adaptive clock speed) not supported - fallback to %u kHz"
 			, actual_khz);
-		} else
-			LOG_INFO("clock speed %d kHz", actual_khz);
-	} else
+		} else {
+			LOG_INFO("clock speed %u kHz", actual_khz);
+		}
+	} else {
 		LOG_INFO("RCLK (adaptive clock speed)");
+	}
 
 	return ERROR_OK;
 }
@@ -201,6 +211,7 @@ int adapter_quit(void)
 
 	free(adapter_config.serial);
 	free(adapter_config.usb_location);
+	free(adapter_config.product_name);
 
 	struct jtag_tap *t = jtag_all_taps();
 	while (t) {
@@ -217,40 +228,52 @@ unsigned int adapter_get_speed_khz(void)
 	return adapter_config.speed_khz;
 }
 
-static int adapter_khz_to_speed(unsigned int khz, int *speed)
+static int adapter_khz_to_speed(unsigned int khz, unsigned int *adapter_specific)
 {
-	LOG_DEBUG("convert khz to adapter specific speed value");
+	LOG_DEBUG("convert kHz to adapter specific speed value");
 	adapter_config.speed_khz = khz;
 	if (!is_adapter_initialized())
 		return ERROR_OK;
+
 	LOG_DEBUG("have adapter set up");
-	if (!adapter_driver->khz) {
-		LOG_ERROR("Translation from khz to adapter speed not implemented");
-		return ERROR_FAIL;
+	if (!adapter_driver->convert_speed) {
+		LOG_DEBUG("Translation of adapter speed from kHz to adapter specific value not implemented");
+		*adapter_specific = khz;
+		return ERROR_OK;
 	}
-	int speed_div1;
-	int retval = adapter_driver->khz(adapter_get_speed_khz(), &speed_div1);
+
+	unsigned int adapter_specific_speed;
+	int retval = adapter_driver->convert_speed(khz, &adapter_specific_speed);
 	if (retval != ERROR_OK)
 		return retval;
-	*speed = speed_div1;
+
+	*adapter_specific = adapter_specific_speed;
 	return ERROR_OK;
 }
 
-static int adapter_rclk_to_speed(unsigned int fallback_speed_khz, int *speed)
+static int adapter_rclk_to_speed(unsigned int fallback_speed_khz, unsigned int *adapter_specific)
 {
-	int retval = adapter_khz_to_speed(0, speed);
+	int retval = adapter_khz_to_speed(0, adapter_specific);
 	if ((retval != ERROR_OK) && fallback_speed_khz) {
 		LOG_DEBUG("trying fallback speed...");
-		retval = adapter_khz_to_speed(fallback_speed_khz, speed);
+		retval = adapter_khz_to_speed(fallback_speed_khz, adapter_specific);
 	}
 	return retval;
 }
 
-static int adapter_set_speed(int speed)
+static int adapter_set_speed(unsigned int adapter_specific)
 {
 	/* this command can be called during CONFIG,
 	 * in which case adapter isn't initialized */
-	return is_adapter_initialized() ? adapter_driver->speed(speed) : ERROR_OK;
+	if (!is_adapter_initialized())
+		return ERROR_OK;
+
+	if (!adapter_driver->set_speed) {
+		LOG_ERROR("The adapter \"%s\" doesn't support configurable speed", adapter_driver->name);
+		return ERROR_NOT_IMPLEMENTED;
+	}
+
+	return adapter_driver->set_speed(adapter_specific);
 }
 
 /** Attempt to configure the adapter for the specified kHz. */
@@ -258,9 +281,12 @@ static int adapter_config_khz(unsigned int khz)
 {
 	LOG_DEBUG("handle adapter khz");
 	adapter_config.clock_mode = CLOCK_MODE_KHZ;
-	int speed = 0;
-	int retval = adapter_khz_to_speed(khz, &speed);
-	return (retval != ERROR_OK) ? retval : adapter_set_speed(speed);
+	unsigned int adapter_specific_speed = 0;
+	int retval = adapter_khz_to_speed(khz, &adapter_specific_speed);
+	if (retval != ERROR_OK)
+		return retval;
+
+	return adapter_set_speed(adapter_specific_speed);
 }
 
 int adapter_config_rclk(unsigned int fallback_speed_khz)
@@ -268,19 +294,22 @@ int adapter_config_rclk(unsigned int fallback_speed_khz)
 	LOG_DEBUG("handle adapter rclk");
 	adapter_config.clock_mode = CLOCK_MODE_RCLK;
 	adapter_config.rclk_fallback_speed_khz = fallback_speed_khz;
-	int speed = 0;
-	int retval = adapter_rclk_to_speed(fallback_speed_khz, &speed);
-	return (retval != ERROR_OK) ? retval : adapter_set_speed(speed);
+	unsigned int adapter_specific_speed = 0;
+	int retval = adapter_rclk_to_speed(fallback_speed_khz, &adapter_specific_speed);
+	if (retval != ERROR_OK)
+		return retval;
+
+	return adapter_set_speed(adapter_specific_speed);
 }
 
-int adapter_get_speed(int *speed)
+int adapter_get_speed(unsigned int *adapter_specific)
 {
 	switch (adapter_config.clock_mode) {
 	case CLOCK_MODE_KHZ:
-		adapter_khz_to_speed(adapter_get_speed_khz(), speed);
+		adapter_khz_to_speed(adapter_get_speed_khz(), adapter_specific);
 		break;
 	case CLOCK_MODE_RCLK:
-		adapter_rclk_to_speed(adapter_config.rclk_fallback_speed_khz, speed);
+		adapter_rclk_to_speed(adapter_config.rclk_fallback_speed_khz, adapter_specific);
 		break;
 	default:
 		LOG_ERROR("BUG: unknown adapter clock mode");
@@ -289,19 +318,31 @@ int adapter_get_speed(int *speed)
 	return ERROR_OK;
 }
 
-int adapter_get_speed_readable(int *khz)
+int adapter_get_speed_readable(unsigned int *out_speed_khz)
 {
-	int speed_var = 0;
-	int retval = adapter_get_speed(&speed_var);
-	if (retval != ERROR_OK)
-		return retval;
 	if (!is_adapter_initialized())
 		return ERROR_OK;
-	if (!adapter_driver->speed_div) {
-		LOG_ERROR("Translation from adapter speed to khz not implemented");
-		return ERROR_FAIL;
+
+	if (!adapter_driver->get_real_speed) {
+		LOG_DEBUG("Adapter does not report the real speed. The same speed as was set reported instead");
+		*out_speed_khz = adapter_get_speed_khz();
+		return ERROR_OK;
 	}
-	return adapter_driver->speed_div(speed_var, khz);
+
+	unsigned int adapter_specific_speed = 0;
+	int retval = adapter_get_speed(&adapter_specific_speed);
+	if (retval != ERROR_OK)
+		return retval;
+
+	return adapter_driver->get_real_speed(adapter_specific_speed, out_speed_khz);
+}
+
+/* See the prototype description in jtag/interface.h
+ * and get_real_speed method in struct adapter_driver */
+int adapter_copy_real_speed(unsigned int speed_khz, unsigned int *out_speed_khz)
+{
+	*out_speed_khz = speed_khz;
+	return ERROR_OK;
 }
 
 const char *adapter_get_required_serial(void)
@@ -343,6 +384,11 @@ const uint16_t *adapter_usb_get_pids(void)
 const char *adapter_usb_get_location(void)
 {
 	return adapter_config.usb_location;
+}
+
+const char *adapter_usb_get_product_name(void)
+{
+	return adapter_config.product_name;
 }
 
 bool adapter_usb_location_equal(uint8_t dev_bus, uint8_t *port_path, size_t path_len)
@@ -741,13 +787,13 @@ COMMAND_HANDLER(handle_adapter_speed_command)
 			return retval;
 	}
 
-	int cur_speed = adapter_get_speed_khz();
+	unsigned int cur_speed = adapter_get_speed_khz();
 	retval = adapter_get_speed_readable(&cur_speed);
 	if (retval != ERROR_OK)
 		return retval;
 
 	if (cur_speed)
-		command_print(CMD, "adapter speed: %d kHz", cur_speed);
+		command_print(CMD, "adapter speed: %u kHz", cur_speed);
 	else
 		command_print(CMD, "adapter speed: RCLK - adaptive");
 
@@ -863,9 +909,9 @@ static COMMAND_HELPER(helper_adapter_gpio_print_config, enum adapter_gpio_config
 {
 	struct adapter_gpio_config *gpio_config = &adapter_config.gpios[gpio_idx];
 	const char *active_state = gpio_config->active_low ? "low" : "high";
-	const char *dir = "";
+	const char *dir;
 	const char *drive = "";
-	const char *pull = "";
+	const char *pull;
 	const char *init_state = "";
 	const char *exit_state = "";
 
@@ -883,6 +929,9 @@ static COMMAND_HELPER(helper_adapter_gpio_print_config, enum adapter_gpio_config
 		break;
 	case ADAPTER_GPIO_DIRECTION_BIDIRECTIONAL:
 		dir = "bidirectional";
+		break;
+	default:
+		dir = "";
 		break;
 	}
 
@@ -909,6 +958,9 @@ static COMMAND_HELPER(helper_adapter_gpio_print_config, enum adapter_gpio_config
 		break;
 	case ADAPTER_GPIO_PULL_DOWN:
 		pull = ", pull-down";
+		break;
+	default:
+		pull = "";
 		break;
 	}
 
@@ -1145,6 +1197,20 @@ COMMAND_HANDLER(handle_usb_vid_pid_command)
 	return ERROR_OK;
 }
 
+COMMAND_HANDLER(handle_usb_product_name_command)
+{
+	if (CMD_ARGC != 1)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	free(adapter_config.product_name);
+	adapter_config.product_name = NULL;
+
+	if (*CMD_ARGV[0])
+		adapter_config.product_name = strdup(CMD_ARGV[0]);
+
+	return ERROR_OK;
+}
+
 static const struct command_registration adapter_usb_command_handlers[] = {
 	{
 		.name = "vid_pid",
@@ -1152,6 +1218,13 @@ static const struct command_registration adapter_usb_command_handlers[] = {
 		.mode = COMMAND_CONFIG,
 		.help = "set the USB VID and PID of the USB device",
 		.usage = "(vid pid)*",
+	},
+	{
+		.name = "product_name",
+		.handler = &handle_usb_product_name_command,
+		.mode = COMMAND_CONFIG,
+		.help = "set the USB product name of the USB device",
+		.usage = "name",
 	},
 #ifdef HAVE_LIBUSB_GET_PORT_NUMBERS
 	{

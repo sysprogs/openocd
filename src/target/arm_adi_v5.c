@@ -655,13 +655,14 @@ static int mem_ap_read(struct adiv5_ap *ap, uint8_t *buffer, uint32_t size, uint
 		if (retval != ERROR_OK)
 			break;
 
-
 		unsigned int drw_ops = DIV_ROUND_UP(this_size, 4);
 		while (drw_ops--) {
 			retval = dap_queue_ap_read(ap, MEM_AP_REG_DRW(dap), read_ptr++);
 			if (retval != ERROR_OK)
 				break;
 		}
+		if (retval != ERROR_OK)
+			break;
 
 		nbytes -= this_size;
 		if (addrinc)
@@ -791,7 +792,6 @@ int dap_dp_init(struct adiv5_dap *dap)
 	LOG_DEBUG("%s", adiv5_dap_name(dap));
 
 	dap->do_reconnect = false;
-	dap_invalidate_cache(dap);
 
 	/*
 	 * Early initialize dap->dp_ctrl_stat.
@@ -882,8 +882,39 @@ int dap_dp_init_or_reconnect(struct adiv5_dap *dap)
 		/* dap connect calls dap_dp_init() after transport dependent initialization */
 		return dap->ops->connect(dap);
 	} else {
+		dap_invalidate_cache(dap);
 		return dap_dp_init(dap);
 	}
+}
+
+/**
+ * Clear the debug and system power-up requests and wait until the DP
+ * acknowledges it, so that the debug and system power domains can be
+ * switched off and the target can enter a low-power mode.
+ *
+ * @param dap The DAP to power down.
+ */
+int dap_dp_power_down(struct adiv5_dap *dap)
+{
+	int retval;
+
+	LOG_DEBUG("%s", adiv5_dap_name(dap));
+
+	/*
+	 * Update the cached value too: clearing a sticky error while polling
+	 * writes it back to CTRL/STAT and must not request the power again.
+	 */
+	dap->dp_ctrl_stat &= ~(CDBGPWRUPREQ | CSYSPWRUPREQ);
+	retval = dap_queue_dp_write(dap, DP_CTRL_STAT, dap->dp_ctrl_stat);
+	if (retval != ERROR_OK)
+		return retval;
+
+	uint32_t ack_mask = CDBGPWRUPACK;
+	if (!dap->ignore_syspwrupack)
+		ack_mask |= CSYSPWRUPACK;
+
+	return dap_dp_poll_register(dap, DP_CTRL_STAT, ack_mask, 0,
+		DAP_POWER_DOMAIN_TIMEOUT);
 }
 
 /**
@@ -1253,6 +1284,7 @@ int dap_put_ap(struct adiv5_ap *ap)
 		/* defaults from dap_instance_init() */
 		ap->ap_num = DP_APSEL_INVALID;
 		ap->memaccess_tck = 255;
+		ap->memaccess_tck_configured = false;
 		ap->tar_autoincr_block = (1 << 10);
 		ap->csw_default = CSW_AHB_DEFAULT;
 		ap->cfg_reg = MEM_AP_REG_CFG_INVALID;
@@ -1493,7 +1525,7 @@ static const struct dap_part_nums {
 	{ ARM_ID, 0x4c4, "Cortex-M4 ROM",              "(ROM Table)", },
 	{ ARM_ID, 0x4c7, "Cortex-M7 PPB ROM",          "(Private Peripheral Bus ROM Table)", },
 	{ ARM_ID, 0x4c8, "Cortex-M7 ROM",              "(ROM Table)", },
-	{ ARM_ID, 0x4c9, "STAR ROM",                   "(ROM Table)", },
+	{ ARM_ID, 0x4c9, "Cortex-M33 or STAR ROM",     "(ROM Table)", },
 	{ ARM_ID, 0x4e0, "Cortex-A35 ROM",             "(v7 Memory Map ROM Table)", },
 	{ ARM_ID, 0x4e4, "Cortex-A76 ROM",             "(ROM Table)", },
 	{ ARM_ID, 0x906, "CoreSight CTI",              "(Cross Trigger)", },
@@ -1572,7 +1604,7 @@ static const struct dap_part_nums {
 	{ ARM_ID, 0xd0c, "Neoverse N1",                "(Debug Unit)", },
 	{ ARM_ID, 0xd13, "Cortex-R52 Debug",           "(Debug Unit)", },
 	{ ARM_ID, 0xd16, "Cortex-R52+ Debug",          "(Debug Unit)", },
-	{ ARM_ID, 0xd21, "STAR Debug",                 "(Debug Unit)", },
+	{ ARM_ID, 0xd21, "Cortex-M33 or STAR Debug",   "(Debug Unit)", },
 	{ ARM_ID, 0xd22, "Cortex-M55 Debug",           "(Debug Unit)", },
 	{ ARM_ID, 0xd43, "Cortex-A65AE Debug",         "(Debug Unit)", },
 	{ ARM_ID, 0xd49, "Neoverse N2",                "(Debug Unit)", },
@@ -1594,6 +1626,12 @@ static const struct dap_part_nums {
 	{ 0x1eb,  0x211, "Tegra 210 ROM",              "(ROM Table)", },
 	{ 0x1eb,  0x302, "Denver Debug",               "(Debug Unit)", },
 	{ 0x1eb,  0x402, "Denver PMU",                 "(Performance Monitor Unit)", },
+	{ 0x516,  0x212, "Ampere Altra Max ROM",       "(ROM Table)", },
+	{ 0x516,  0x280, "Ampere Altra ROM",           "(ROM Table)", },
+	{ 0x516,  0x310, "AmpereOne AC03 ROM",         "(ROM Table)", },
+	{ 0x516,  0x410, "AmpereOne AC04 ROM",         "(ROM Table)", },
+	{ 0x516,  0x411, "AmpereOneM AC04_1 ROM",      "(ROM Table)", },
+	{ 0x516,  0xac3, "AmpereOne Family ROM",       "(ROM Table)", },
 	{ 0x575,  0x132, "STAR SCS",                   "(System Control Space)", },
 	{ 0x575,  0x4d2, "Cortex-M52 ROM",             "(ROM Table)", },
 	{ 0x575,  0xd24, "Cortex-M52 Debug",           "(Debug Unit)", },
@@ -2500,7 +2538,7 @@ int adiv5_jim_configure_ext(struct target *target, struct jim_getopt_info *goi,
 		if (target->tap_configured) {
 			pc->dap = NULL;
 			Jim_SetResultString(goi->interp,
-				"-chain-position and -dap configparams are mutually exclusive!", -1);
+				"-tap and -dap configparams are mutually exclusive", -1);
 			return JIM_ERR;
 		}
 		target->tap = pc->dap->tap;
@@ -2670,6 +2708,7 @@ COMMAND_HANDLER(dap_memaccess_command)
 		}
 		COMMAND_PARSE_NUMBER(u32, CMD_ARGV[0], memaccess_tck);
 		ap->memaccess_tck = memaccess_tck;
+		ap->memaccess_tck_configured = true;
 		break;
 	default:
 		return ERROR_COMMAND_SYNTAX_ERROR;
@@ -2995,7 +3034,7 @@ const struct command_registration dap_instance_commands[] = {
 	{
 		.name = "memaccess",
 		.handler = dap_memaccess_command,
-		.mode = COMMAND_EXEC,
+		.mode = COMMAND_ANY,
 		.help = "set/get number of extra tck for MEM-AP memory "
 			"bus access [0-255]",
 		.usage = "[cycles]",

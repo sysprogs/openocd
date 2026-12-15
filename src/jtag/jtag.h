@@ -146,6 +146,12 @@ struct jtag_tap {
 void jtag_tap_init(struct jtag_tap *tap);
 void jtag_tap_free(struct jtag_tap *tap);
 
+static inline void jtag_ir_cache_invalidate(struct jtag_tap *tap)
+{
+	/* Mark the cached IR as BYPASS (all ones) so the next access scans IR again */
+	buf_set_ones(tap->cur_instr, tap->ir_length);
+}
+
 struct jtag_tap *jtag_all_taps(void);
 const char *jtag_tap_name(const struct jtag_tap *tap);
 struct jtag_tap *jtag_tap_by_string(const char *dotted_name);
@@ -544,6 +550,41 @@ int jtag_srst_asserted(int *srst_asserted);
 void jtag_check_value_mask(struct scan_field *field, uint8_t *value, uint8_t *mask);
 
 void jtag_sleep(uint32_t us);
+
+enum cjtag_scfmt {
+	JSCAN0,		// classic 4-wire JTAG, IEEE 1149.1
+	// IEEE 1149.7 optons follow:
+	JSCAN3,		// classic 4-wire JTAG compatible with Star-4 topology
+	OSCAN1 = 9,	// 2-wire optimized mode 1 (mandatory advanced format)
+	OSCAN2,
+};
+
+/** Get the currently selected cJTAG scan format */
+enum cjtag_scfmt cjtag_get_scfmt(void);
+
+/**
+ * Set cJTAG scan format
+ * If the adapter is connected, changes the format immediately.
+ *
+ * @param fmt the scan format to select
+ * @returns ERROR_OK on success, or an error code on failure.
+ */
+int cjtag_set_scfmt(enum cjtag_scfmt scfmt);
+
+/** Convenience test if the currently selected cJTAG scan format
+ *  is related to an advanced protocol */
+static inline bool cjtag_is_advanced_proto(void)
+{
+	return cjtag_get_scfmt() > JSCAN3;
+}
+
+/**
+ * Adds cJTAG TAP.7 escape sequence to queue.
+ * @param tms_edges The number of TMS/TMSC signal edges toggled
+ * while keeping TCK/TCKC high
+ * @returns ERROR_OK on success, or an error code on failure.
+ */
+int cjtag_add_escape_seq(unsigned int tms_edges);
 
 /*
  * The JTAG subsystem defines a number of error codes,

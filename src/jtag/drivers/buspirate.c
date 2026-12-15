@@ -98,7 +98,6 @@ enum {
 
 /* SWD mode specific */
 static bool swd_mode;
-static int  queued_retval;
 static char swd_features;
 
 static int buspirate_fd = -1;
@@ -112,8 +111,8 @@ static enum tap_state last_tap_state = TAP_RESET;
 
 /* SWD interface */
 static int buspirate_swd_init(void);
-static void buspirate_swd_read_reg(uint8_t cmd, uint32_t *value, uint32_t ap_delay_clk);
-static void buspirate_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk);
+static int buspirate_swd_read_reg(uint8_t cmd, uint32_t *value, uint32_t ap_delay_clk);
+static int buspirate_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk);
 static int buspirate_swd_switch_seq(enum swd_special_seq seq);
 static int buspirate_swd_run_queue(void);
 
@@ -1157,9 +1156,7 @@ static unsigned char buspirate_jtag_command(int fd,
 /* TODO add support for WIN32 and others ! */
 static int buspirate_serial_open(char *port)
 {
-	int fd;
-	fd = open(buspirate_port, O_RDWR | O_NOCTTY | O_NDELAY);
-	return fd;
+	return open(buspirate_port, O_RDWR | O_NOCTTY | O_NDELAY);
 }
 
 
@@ -1314,14 +1311,34 @@ static int buspirate_swd_switch_seq(enum swd_special_seq seq)
 		sequence = swd_seq_jtag_to_swd;
 		sequence_len = DIV_ROUND_UP(swd_seq_jtag_to_swd_len, 8);
 		break;
+	case JTAG_TO_DORMANT:
+		LOG_DEBUG("JTAG-to-DORMANT");
+		sequence = swd_seq_jtag_to_dormant;
+		sequence_len = DIV_ROUND_UP(swd_seq_jtag_to_dormant_len, 8);
+		break;
 	case SWD_TO_JTAG:
 		LOG_DEBUG("SWD-to-JTAG");
 		sequence = swd_seq_swd_to_jtag;
 		sequence_len = DIV_ROUND_UP(swd_seq_swd_to_jtag_len, 8);
 		break;
+	case SWD_TO_DORMANT:
+		LOG_DEBUG("SWD-to-DORMANT");
+		sequence = swd_seq_swd_to_dormant;
+		sequence_len = DIV_ROUND_UP(swd_seq_swd_to_dormant_len, 8);
+		break;
+	case DORMANT_TO_SWD:
+		LOG_DEBUG("DORMANT-to-SWD");
+		sequence = swd_seq_dormant_to_swd;
+		sequence_len = DIV_ROUND_UP(swd_seq_dormant_to_swd_len, 8);
+		break;
+	case DORMANT_TO_JTAG:
+		LOG_DEBUG("DORMANT-to-JTAG");
+		sequence = swd_seq_dormant_to_jtag;
+		sequence_len = DIV_ROUND_UP(swd_seq_dormant_to_jtag_len, 8);
+		break;
 	default:
 		LOG_ERROR("Sequence %d not supported", seq);
-		return ERROR_FAIL;
+		return ERROR_NOT_IMPLEMENTED;
 	}
 
 	no_bytes = sequence_len;
@@ -1400,17 +1417,12 @@ static void buspirate_swd_clear_sticky_errors(void)
 		STKCMPCLR | STKERRCLR | WDERRCLR | ORUNERRCLR, 0);
 }
 
-static void buspirate_swd_read_reg(uint8_t cmd, uint32_t *value, uint32_t ap_delay_clk)
+static int buspirate_swd_read_reg(uint8_t cmd, uint32_t *value, uint32_t ap_delay_clk)
 {
 	uint8_t tmp[16];
 
 	LOG_DEBUG("buspirate_swd_read_reg");
 	assert(cmd & SWD_CMD_RNW);
-
-	if (queued_retval != ERROR_OK) {
-		LOG_DEBUG("Skip buspirate_swd_read_reg because queued_retval=%d", queued_retval);
-		return;
-	}
 
 	cmd |= SWD_CMD_START | SWD_CMD_PARK;
 	uint8_t ack = buspirate_swd_write_header(cmd);
@@ -1444,40 +1456,32 @@ static void buspirate_swd_read_reg(uint8_t cmd, uint32_t *value, uint32_t ap_del
 	case SWD_ACK_OK:
 		if (parity != parity_u32(data)) {
 			LOG_DEBUG("Read data parity mismatch %x %x", parity, parity_u32(data));
-			queued_retval = ERROR_FAIL;
-			return;
+			return ERROR_SWD_FAIL;
 		}
 		if (value)
 			*value = data;
 		if (cmd & SWD_CMD_APNDP)
 			buspirate_swd_idle_clocks(ap_delay_clk);
-		return;
+		return ERROR_OK;
 	case SWD_ACK_WAIT:
 		LOG_DEBUG("SWD_ACK_WAIT");
 		buspirate_swd_clear_sticky_errors();
-		return;
+		return ERROR_WAIT;
 	case SWD_ACK_FAULT:
 		LOG_DEBUG("SWD_ACK_FAULT");
-		queued_retval = ack;
-		return;
+		return ERROR_SWD_FAULT;
 	default:
 		LOG_DEBUG("No valid acknowledge: ack=%d", ack);
-		queued_retval = ack;
-		return;
+		return ERROR_SWD_FAIL;
 	}
 }
 
-static void buspirate_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk)
+static int buspirate_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk)
 {
 	uint8_t tmp[16];
 
 	LOG_DEBUG("buspirate_swd_write_reg");
 	assert(!(cmd & SWD_CMD_RNW));
-
-	if (queued_retval != ERROR_OK) {
-		LOG_DEBUG("Skip buspirate_swd_write_reg because queued_retval=%d", queued_retval);
-		return;
-	}
 
 	cmd |= SWD_CMD_START | SWD_CMD_PARK;
 	uint8_t ack = buspirate_swd_write_header(cmd);
@@ -1502,19 +1506,17 @@ static void buspirate_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_del
 	case SWD_ACK_OK:
 		if (cmd & SWD_CMD_APNDP)
 			buspirate_swd_idle_clocks(ap_delay_clk);
-		return;
+		return ERROR_OK;
 	case SWD_ACK_WAIT:
 		LOG_DEBUG("SWD_ACK_WAIT");
 		buspirate_swd_clear_sticky_errors();
-		return;
+		return ERROR_WAIT;
 	case SWD_ACK_FAULT:
 		LOG_DEBUG("SWD_ACK_FAULT");
-		queued_retval = ack;
-		return;
+		return ERROR_SWD_FAULT;
 	default:
 		LOG_DEBUG("No valid acknowledge: ack=%d", ack);
-		queued_retval = ack;
-		return;
+		return ERROR_SWD_FAIL;
 	}
 }
 
@@ -1525,8 +1527,5 @@ static int buspirate_swd_run_queue(void)
 	 * ensure that data is clocked through the AP. */
 	buspirate_swd_idle_clocks(8);
 
-	int retval = queued_retval;
-	queued_retval = ERROR_OK;
-	LOG_DEBUG("SWD queue return value: %02x", retval);
-	return retval;
+	return ERROR_OK;
 }

@@ -200,9 +200,7 @@ static int efinix_load(struct pld_device *pld_device, const char *filename)
 
 	/* entering RUN/TEST for 100 cycles */
 	jtag_add_runtest(RUNTEST_FINISH_CYCLES, TAP_IDLE);
-	retval = jtag_execute_queue();
-
-	return retval;
+	return jtag_execute_queue();
 }
 
 static int efinix_get_ipdbg_hub(int user_num, struct pld_device *pld_device, struct pld_ipdbg_hub *hub)
@@ -261,7 +259,10 @@ PLD_CREATE_COMMAND_HANDLER(efinix_pld_create_command)
 	if (CMD_ARGC != 4 && CMD_ARGC != 6)
 		return ERROR_COMMAND_SYNTAX_ERROR;
 
-	if (strcmp(CMD_ARGV[2], "-chain-position") != 0)
+	if (!strcmp(CMD_ARGV[2], "-chain-position"))
+		LOG_WARNING("[%s] DEPRECATED! '-chain-position' will be removed in the future, use '-tap' instead",
+			CMD_ARGV[0]);
+	else if (strcmp(CMD_ARGV[2], "-tap") != 0)
 		return ERROR_COMMAND_SYNTAX_ERROR;
 
 	struct jtag_tap *tap = jtag_tap_by_string(CMD_ARGV[3]);

@@ -247,6 +247,10 @@ int interface_add_tms_seq(unsigned int num_bits, const uint8_t *seq, enum tap_st
 	if (!cmd->cmd.tms)
 		return ERROR_FAIL;
 
+	/* JTAG state after TMS sequence or TAP_INVALID if we end in SWD mode.
+	 * Should be honoured at least in the drivers with cJTAG support */
+	cmd->cmd.tms->end_state = state;
+
 	/* copy the bits; our caller doesn't guarantee they'll persist */
 	cmd->cmd.tms->num_bits = num_bits;
 	cmd->cmd.tms->bits = buf_cpy(seq,
@@ -336,6 +340,20 @@ int interface_jtag_add_sleep(uint32_t us)
 
 	cmd->cmd.sleep = cmd_queue_alloc(sizeof(struct sleep_command));
 	cmd->cmd.sleep->us = us;
+
+	return ERROR_OK;
+}
+
+int interface_cjtag_add_escape_seq(unsigned int tms_edges)
+{
+	struct jtag_command *cmd = cmd_queue_alloc(sizeof(struct jtag_command));
+
+	jtag_queue_command(cmd);
+
+	cmd->type = CJTAG_ESCAPE_SEQ;
+
+	cmd->cmd.cjtag_escape_seq = cmd_queue_alloc(sizeof(struct cjtag_escape_seq_command));
+	cmd->cmd.cjtag_escape_seq->tms_edges = tms_edges;
 
 	return ERROR_OK;
 }

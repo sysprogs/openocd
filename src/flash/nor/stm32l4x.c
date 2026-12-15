@@ -408,6 +408,10 @@ static const struct stm32l4_rev stm32wba6x_revs[] = {
 	{ 0x1000, "A" }, { 0x1001, "Z" },
 };
 
+static const struct stm32l4_rev stm32wba2x_revs[] = {
+	{ 0x1000, "A" },
+};
+
 static const struct stm32l4_rev stm32wb1xx_revs[] = {
 	{ 0x1000, "A" }, { 0x2000, "B" },
 };
@@ -789,6 +793,18 @@ static const struct stm32l4_part_info stm32l4_parts[] = {
 	  .flash_regs_base       = 0x40022000,
 	  .fsize_addr            = 0x0BFA07A0,
 	  .otp_base              = 0x0BFA0000,
+	  .otp_size              = 512,
+	},
+	{
+	  .id                    = DEVID_STM32WBA2X,
+	  .revs                  = stm32wba2x_revs,
+	  .num_revs              = ARRAY_SIZE(stm32wba2x_revs),
+	  .device_str            = "STM32WBA2x",
+	  .max_flash_size_kb     = 512,
+	  .flags                 = F_HAS_TZ | F_HAS_L5_FLASH_REGS | F_WRP_HAS_LOCK,
+	  .flash_regs_base       = 0x40022000,
+	  .fsize_addr            = 0x0BF8D7A0,
+	  .otp_base              = 0x0BF8D000,
 	  .otp_size              = 512,
 	},
 	{
@@ -1884,7 +1900,7 @@ static int stm32l4_read_idcode(struct flash_bank *bank, uint32_t *id)
 	struct target *target = bank->target;
 
 	/* try reading possible IDCODE registers, in the following order */
-	uint32_t dbgmcu_idcode[] = {DBGMCU_IDCODE_L4_G4, DBGMCU_IDCODE_G0, DBGMCU_IDCODE_L5};
+	uint32_t dbgmcu_idcode[] = {DBGMCU_IDCODE_L4_G4, DBGMCU_IDCODE_L5, DBGMCU_IDCODE_G0};
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(dbgmcu_idcode); i++) {
 		retval = target_read_u32(target, dbgmcu_idcode[i], id);
@@ -2244,13 +2260,17 @@ static int stm32l4_probe(struct flash_bank *bank)
 		}
 		break;
 	case DEVID_STM32WBA5X:
-	case DEVID_STM32WBA6X:
 		/* according to RM0493 Rev 7, Chapter 7.3.1
-		 * WBA5xx have 8K page size and are always
-		 *  single bank.
-		 * According to RM0515 Rev 4, Chapter 7.3.1
-		 * WBA6xx have 8K page size and are always
-		 * DUAL BANK
+		 * WBA5xx have 8K page size and are always single bank.
+		 */
+		page_size_kb = 8;
+		num_pages = flash_size_kb / page_size_kb;
+		stm32l4_info->bank1_sectors = num_pages;
+		break;
+	case DEVID_STM32WBA6X:
+		/* according to RM0515 Rev 4, Chapter 7.3.1
+		 * WBA6xx have 8K page size and can be single or dual bank,
+		 * depending on FLASH_OPTR:DUALBANK.
 		 */
 		page_size_kb = 8;
 		num_pages = flash_size_kb / page_size_kb;
@@ -2262,6 +2282,7 @@ static int stm32l4_probe(struct flash_bank *bank)
 		break;
 	case DEVID_STM32WB5XX:
 	case DEVID_STM32WB3XX:
+	case DEVID_STM32WBA2X:
 		/* single bank flash */
 		page_size_kb = 4;
 		num_pages = flash_size_kb / page_size_kb;
@@ -2521,11 +2542,16 @@ COMMAND_HANDLER(stm32l4_handle_option_write_command)
 	if (CMD_ARGC > 3)
 		COMMAND_PARSE_NUMBER(u32, CMD_ARGV[3], mask);
 
-	command_print(CMD, "%s Option written.\n"
-				"INFO: a reset or power cycle is required "
-				"for the new settings to take effect.", bank->driver->name);
-
 	retval = stm32l4_write_option(bank, reg_offset, value, mask);
+
+	if (retval == ERROR_OK) {
+		command_print(CMD, "%s Option written.\n"
+					"INFO: a reset or power cycle is required "
+					"for the new settings to take effect", bank->driver->name);
+	} else {
+		command_print(CMD, "Failed to write %s option", bank->driver->name);
+	}
+
 	return retval;
 }
 

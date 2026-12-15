@@ -752,7 +752,7 @@ static COMMAND_HELPER(command_help_show, struct help_entry *c,
 
 		/* Normal commands are runtime-only; highlight exceptions */
 		if (mode != COMMAND_EXEC) {
-			const char *stage_msg = "";
+			const char *stage_msg;
 
 			switch (mode) {
 			case COMMAND_CONFIG:
@@ -1181,6 +1181,8 @@ struct command_context *command_init(const char *startup_tcl, Jim_Interp *interp
 		/* Add all the Jim core commands */
 		Jim_RegisterCoreCommands(interp);
 		Jim_InitStaticExtensions(interp);
+		/* keep Tcl stdout unbuffered like main() does; jimtcl >= 0.83 has its own buffer */
+		Jim_Eval(interp, "stdout buffering none");
 	}
 
 	context->interp = interp;

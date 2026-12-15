@@ -253,6 +253,8 @@
 #define KINETIS_SDID_S32K_DERIVATE_KXX6	0x00600000
 #define KINETIS_SDID_S32K_DERIVATE_KXX8	0x00800000
 
+#define KINETIS_SDID_S32K_FEATURE_CSEC	0x00000080
+
 struct kinetis_flash_bank {
 	struct kinetis_chip *k_chip;
 	bool probed;
@@ -274,6 +276,11 @@ struct kinetis_flash_bank {
 };
 
 #define KINETIS_MAX_BANKS 4u
+
+enum kinetis_chip_type {
+	KINETIS_CT_KINETIS = 0,
+	KINETIS_CT_S32K,
+};
 
 struct kinetis_chip {
 	struct target *target;
@@ -298,10 +305,7 @@ struct kinetis_chip {
 	uint32_t progr_accel_ram;
 	uint32_t sim_base;
 
-	enum {
-	      CT_KINETIS = 0,
-	      CT_S32K,
-	} chip_type;
+	enum kinetis_chip_type chip_type;
 
 	enum {
 		FS_PROGRAM_SECTOR = 1,
@@ -901,6 +905,13 @@ static struct kinetis_chip *kinetis_get_chip(struct target *target)
 	return NULL;
 }
 
+static uint8_t kinetis_fcfg1_depart(enum kinetis_chip_type chip_type, uint32_t sim_fcfg1)
+{
+	unsigned int shift = chip_type == KINETIS_CT_S32K ? 12 : 8;
+
+	return (sim_fcfg1 >> shift) & 0x0f;
+}
+
 static int kinetis_chip_options(struct kinetis_chip *k_chip, int argc, const char *argv[])
 {
 	for (int i = 0; i < argc; i++) {
@@ -908,7 +919,7 @@ static int kinetis_chip_options(struct kinetis_chip *k_chip, int argc, const cha
 			if (i + 1 < argc)
 				k_chip->sim_base = strtoul(argv[++i], NULL, 0);
 		} else if (strcmp(argv[i], "-s32k") == 0) {
-			k_chip->chip_type = CT_S32K;
+			k_chip->chip_type = KINETIS_CT_S32K;
 		} else
 			LOG_ERROR("Unsupported flash bank option %s", argv[i]);
 	}
@@ -1174,7 +1185,7 @@ static int kinetis_disable_wdog(struct kinetis_chip *k_chip)
 
 	if (!k_chip->probed) {
 		switch (k_chip->chip_type) {
-		case CT_S32K:
+		case KINETIS_CT_S32K:
 			retval = kinetis_probe_chip_s32k(k_chip);
 			break;
 		default:
@@ -1224,7 +1235,6 @@ static int kinetis_disable_wdog(struct kinetis_chip *k_chip)
 
 COMMAND_HANDLER(kinetis_disable_wdog_handler)
 {
-	int result;
 	struct target *target = get_current_target(CMD_CTX);
 	struct kinetis_chip *k_chip = kinetis_get_chip(target);
 
@@ -1234,8 +1244,7 @@ COMMAND_HANDLER(kinetis_disable_wdog_handler)
 	if (CMD_ARGC > 0)
 		return ERROR_COMMAND_SYNTAX_ERROR;
 
-	result = kinetis_disable_wdog(k_chip);
-	return result;
+	return kinetis_disable_wdog(k_chip);
 }
 
 
@@ -1589,8 +1598,7 @@ static int kinetis_read_pmstat(struct kinetis_chip *k_chip, uint8_t *pmstat)
 
 	switch (k_chip->sysmodectrlr_type) {
 	case KINETIS_SMC:
-		result = target_read_u8(target, SMC_PMSTAT, pmstat);
-		return result;
+		return target_read_u8(target, SMC_PMSTAT, pmstat);
 
 	case KINETIS_SMC32:
 		result = target_read_u32(target, SMC32_PMSTAT, &stat32);
@@ -2124,6 +2132,7 @@ static int kinetis_probe_chip_s32k(struct kinetis_chip *k_chip)
 	k_chip->progr_accel_ram = FLEXRAM;
 	k_chip->flash_support = FS_PROGRAM_PHRASE | FS_PROGRAM_SECTOR;
 	k_chip->watchdog_type = KINETIS_WDOG32_KE1X;
+	k_chip->sysmodectrlr_type = KINETIS_SMC32;
 
 	if (k_chip->sim_base == 0)
 		k_chip->sim_base = SIM_BASE;
@@ -2236,7 +2245,18 @@ static int kinetis_probe_chip_s32k(struct kinetis_chip *k_chip)
 	fcfg1_eesize = (k_chip->sim_fcfg1 >> 16) & 0x0f;
 	if (fcfg1_eesize <= 9)
 		ee_size = (16 << (10 - fcfg1_eesize));
-	if ((fcfg1_depart & 0x8) == 0) {
+	if (fcfg1_depart == 0xf) {
+		/* Default value. On most S32K1xx, this means FlexNVM is not partitioned. But on S32K148, this
+		   can be valid (and mean 512KB DFlash / 0KB EEPROM backup) _if_ a PGMPART has been previously
+		   launched. We can't distinguish this, so there we treat it as a valid value. */
+		if (generation == 1 && subseries == 4 && derivate == 8) {
+			LOG_WARNING("DEPART 0b1111 on S32K148: assuming 512 KiB DFlash. This is only valid if a PGMPART"
+				" has been previously launched. Use DEPART 0b0000 to avoid this warning.");
+			k_chip->dflash_size = k_chip->nvm_size;
+		} else {
+			k_chip->dflash_size = 0;
+		}
+	} else if ((fcfg1_depart & 0x8) == 0) {
 		/* Binary 0xxx values encode the amount reserved for EEPROM emulation. */
 		if (fcfg1_depart)
 			k_chip->dflash_size = k_chip->nvm_size - (4096 << fcfg1_depart);
@@ -2922,7 +2942,7 @@ static int kinetis_probe(struct flash_bank *bank)
 
 	if (!k_chip->probed) {
 		switch (k_chip->chip_type) {
-		case CT_S32K:
+		case KINETIS_CT_S32K:
 			result = kinetis_probe_chip_s32k(k_chip);
 			break;
 		default:
@@ -3000,7 +3020,7 @@ static int kinetis_probe(struct flash_bank *bank)
 	}
 
 	/* S32K1xx does not implement FCFG2 register. Skip checks. */
-	if (k_chip->chip_type != CT_S32K) {
+	if (k_chip->chip_type != KINETIS_CT_S32K) {
 		fcfg2_pflsh = (uint8_t)((k_chip->sim_fcfg2 >> 23) & 0x01);
 		fcfg2_maxaddr0 = (uint8_t)((k_chip->sim_fcfg2 >> 24) & 0x7f);
 		fcfg2_maxaddr1 = (uint8_t)((k_chip->sim_fcfg2 >> 16) & 0x7f);
@@ -3104,7 +3124,7 @@ static int kinetis_blank_check(struct flash_bank *bank)
 		uint8_t ftfx_fstat;
 
 		if (use_block_cmd && k_bank->flash_class == FC_FLEX_NVM) {
-			uint8_t fcfg1_depart = (uint8_t)((k_chip->sim_fcfg1 >> 8) & 0x0f);
+			uint8_t fcfg1_depart = kinetis_fcfg1_depart(k_chip->chip_type, k_chip->sim_fcfg1);
 			/* block operation cannot be used on FlexNVM when EEPROM backup partition is set */
 			if (fcfg1_depart != 0xf && fcfg1_depart != 0)
 				use_block_cmd = false;
@@ -3163,14 +3183,14 @@ COMMAND_HANDLER(kinetis_nvm_partition)
 	uint8_t ee_size_code = 0x3f;
 	uint8_t flex_nvm_partition_code = 0;
 	uint8_t ee_split = 3;
+	uint8_t csec_key_size = 0;
 	struct target *target = get_current_target(CMD_CTX);
 	struct kinetis_chip *k_chip;
 	uint32_t sim_fcfg1;
 
 	k_chip = kinetis_get_chip(target);
-
-	if (k_chip->chip_type == CT_S32K) {
-		LOG_ERROR("NVM partition not supported on S32K1xx (yet).");
+	if (!k_chip) {
+		command_print(CMD, "[%s] is not a Kinetis chip", target_name(target));
 		return ERROR_FAIL;
 	}
 
@@ -3186,15 +3206,11 @@ COMMAND_HANDLER(kinetis_nvm_partition)
 	}
 	switch (sz_type) {
 	case SHOW_INFO:
-		if (!k_chip) {
-			LOG_ERROR("Chip not probed.");
-			return ERROR_FAIL;
-		}
 		result = target_read_u32(target, k_chip->sim_base + SIM_FCFG1_OFFSET, &sim_fcfg1);
 		if (result != ERROR_OK)
 			return result;
 
-		flex_nvm_partition_code = (uint8_t)((sim_fcfg1 >> 8) & 0x0f);
+		flex_nvm_partition_code = kinetis_fcfg1_depart(k_chip->chip_type, sim_fcfg1);
 		switch (flex_nvm_partition_code) {
 		case 0:
 			command_print(CMD, "No EEPROM backup, data flash only");
@@ -3250,9 +3266,14 @@ COMMAND_HANDLER(kinetis_nvm_partition)
 			if (ee1 + ee2 == (16u << 10) >> log2)
 				break;
 			if (ee1 + ee2 > (16u << 10) >> log2 || log2 >= 9) {
-				LOG_ERROR("Unsupported EEPROM size");
+				command_print(CMD, "Unsupported EEPROM size");
 				return ERROR_FLASH_OPERATION_FAILED;
 			}
+		}
+
+		if (k_chip->chip_type == KINETIS_CT_S32K && ee1 != ee2) {
+			command_print(CMD, "S32K1xx EEPROM cannot be split into two blocks");
+			return ERROR_COMMAND_ARGUMENT_INVALID;
 		}
 
 		if (ee1 * 3 == ee2)
@@ -3260,7 +3281,7 @@ COMMAND_HANDLER(kinetis_nvm_partition)
 		else if (ee1 * 7 == ee2)
 			ee_split = 0;
 		else if (ee1 != ee2) {
-			LOG_ERROR("Unsupported EEPROM sizes ratio");
+			command_print(CMD, "Unsupported EEPROM sizes ratio");
 			return ERROR_FLASH_OPERATION_FAILED;
 		}
 
@@ -3271,6 +3292,53 @@ COMMAND_HANDLER(kinetis_nvm_partition)
 		COMMAND_PARSE_ON_OFF(CMD_ARGV[4], enable);
 	if (enable)
 		load_flex_ram = 0;
+
+	if (CMD_ARGC >= 6) {
+		unsigned int csec_keys;
+
+		COMMAND_PARSE_NUMBER(uint, CMD_ARGV[5], csec_keys);
+		switch (csec_keys) {
+		case 0:
+			csec_key_size = 0;
+			break;
+		case 5:
+			csec_key_size = 1;
+			break;
+		case 10:
+			csec_key_size = 2;
+			break;
+		case 20:
+			csec_key_size = 3;
+			break;
+		default:
+			command_print(CMD, "Number of CSEc keys must be 0, 5, 10 or 20");
+			return ERROR_COMMAND_ARGUMENT_INVALID;
+		}
+	}
+
+	if (csec_key_size) {
+		if (k_chip->chip_type != KINETIS_CT_S32K) {
+			command_print(CMD, "CSEc keys not supported on this device");
+			return ERROR_COMMAND_ARGUMENT_INVALID;
+		}
+		if (!k_chip->probed) {
+			result = kinetis_probe_chip_s32k(k_chip);
+			if (result != ERROR_OK)
+				return result;
+		}
+		if (!(k_chip->sim_sdid & KINETIS_SDID_S32K_FEATURE_CSEC)) {
+			command_print(CMD, "CSEc keys not supported on this device");
+			return ERROR_COMMAND_ARGUMENT_INVALID;
+		}
+		if (ee1 + ee2 == 0 || load_flex_ram) {
+			command_print(CMD, "CSEc keys require EEPROM with FlexRAM loading during reset");
+			return ERROR_COMMAND_ARGUMENT_INVALID;
+		}
+	}
+
+	/* S32K1xx has no EEPROM split and rejects the command if split bits are set */
+	if (k_chip->chip_type == KINETIS_CT_S32K)
+		ee_size_code &= 0x0f;
 
 	LOG_INFO("DEPART 0x%" PRIx8 ", EEPROM size code 0x%" PRIx8,
 		 flex_nvm_partition_code, ee_size_code);
@@ -3284,7 +3352,7 @@ COMMAND_HANDLER(kinetis_nvm_partition)
 	if (result != ERROR_OK)
 		return result;
 
-	result = kinetis_ftfx_command(target, FTFX_CMD_PGMPART, load_flex_ram,
+	result = kinetis_ftfx_command(target, FTFX_CMD_PGMPART, load_flex_ram | csec_key_size << 16,
 				      ee_size_code, flex_nvm_partition_code, 0, 0,
 				      0, 0, 0, 0,  NULL);
 	if (result != ERROR_OK)
@@ -3292,13 +3360,11 @@ COMMAND_HANDLER(kinetis_nvm_partition)
 
 	command_print(CMD, "FlexNVM partition set. Please reset MCU.");
 
-	if (k_chip) {
-		first_nvm_bank = k_chip->num_pflash_blocks;
-		num_blocks = k_chip->num_pflash_blocks + k_chip->num_nvm_blocks;
-		for (bank_idx = first_nvm_bank; bank_idx < num_blocks; bank_idx++)
-			k_chip->banks[bank_idx].probed = false;	/* re-probe before next use */
-		k_chip->probed = false;
-	}
+	first_nvm_bank = k_chip->num_pflash_blocks;
+	num_blocks = k_chip->num_pflash_blocks + k_chip->num_nvm_blocks;
+	for (bank_idx = first_nvm_bank; bank_idx < num_blocks; bank_idx++)
+		k_chip->banks[bank_idx].probed = false;	/* re-probe before next use */
+	k_chip->probed = false;
 
 	command_print(CMD, "FlexNVM banks will be re-probed to set new data flash size.");
 	return ERROR_OK;
@@ -3406,8 +3472,9 @@ static const struct command_registration kinetis_exec_command_handlers[] = {
 		.name = "nvm_partition",
 		.mode = COMMAND_EXEC,
 		.help = "Show/set data flash or EEPROM backup size in kilobytes,"
-			" set two EEPROM sizes in bytes and FlexRAM loading during reset",
-		.usage = "('info'|'dataflash' size|'eebkp' size) [eesize1 eesize2] ['on'|'off']",
+			" set two EEPROM sizes in bytes, FlexRAM loading during reset"
+			" and number of CSEc keys",
+		.usage = "('info'|'dataflash' size|'eebkp' size) [eesize1 eesize2] ['on'|'off'] [csec_keys]",
 		.handler = kinetis_nvm_partition,
 	},
 	{

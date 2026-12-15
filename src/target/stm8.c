@@ -33,7 +33,7 @@ static int stm8_set_breakpoint(struct target *target,
 static void stm8_enable_watchpoints(struct target *target);
 static int stm8_unset_watchpoint(struct target *target,
 		struct watchpoint *watchpoint);
-static int (*adapter_speed)(int speed);
+static int (*stm8_adapter_set_speed_orig)(unsigned int speed);
 
 static const struct {
 	unsigned int id;
@@ -584,7 +584,6 @@ static int stm8_write_regs(struct target *target, uint32_t regs[])
 
 static int stm8_get_core_reg(struct reg *reg)
 {
-	int retval;
 	struct stm8_core_reg *stm8_reg = reg->arch_info;
 	struct target *target = stm8_reg->target;
 	struct stm8_common *stm8 = target_to_stm8(target);
@@ -592,9 +591,7 @@ static int stm8_get_core_reg(struct reg *reg)
 	if (target->state != TARGET_HALTED)
 		return ERROR_TARGET_NOT_HALTED;
 
-	retval = stm8->read_core_reg(target, stm8_reg->num);
-
-	return retval;
+	return stm8->read_core_reg(target, stm8_reg->num);
 }
 
 static int stm8_set_core_reg(struct reg *reg, uint8_t *buf)
@@ -830,12 +827,12 @@ static int stm8_read_memory(struct target *target, target_addr_t address,
 	return retval;
 }
 
-static int stm8_speed(int speed)
+static int stm8_set_speed(unsigned int speed)
 {
 	int retval;
 	uint8_t csr;
 
-	LOG_DEBUG("stm8_speed: %d", speed);
+	LOG_DEBUG("stm8_speed: %u", speed);
 
 	csr = SAFE_MASK | SWIM_DM;
 	if (speed >= SWIM_FREQ_HIGH)
@@ -845,7 +842,7 @@ static int stm8_speed(int speed)
 	retval = stm8_write_u8(NULL, SWIM_CSR, csr);
 	if (retval != ERROR_OK)
 		return retval;
-	return adapter_speed(speed);
+	return stm8_adapter_set_speed_orig(speed);
 }
 
 static int stm8_init(struct command_context *cmd_ctx, struct target *target)
@@ -854,10 +851,10 @@ static int stm8_init(struct command_context *cmd_ctx, struct target *target)
 	 * FIXME: this is a temporarily hack that needs better implementation.
 	 * Being the only overwrite of adapter_driver, it prevents declaring const
 	 * the struct adapter_driver.
-	 * intercept adapter_driver->speed() calls
+	 * intercept adapter_driver->set_speed() calls
 	 */
-	adapter_speed = adapter_driver->speed;
-	adapter_driver->speed = stm8_speed;
+	stm8_adapter_set_speed_orig = adapter_driver->set_speed;
+	adapter_driver->set_speed = stm8_set_speed;
 
 	stm8_build_reg_cache(target);
 
@@ -1169,8 +1166,10 @@ static int stm8_read_core_reg(struct target *target, unsigned int num)
 	/* get pointers to arch-specific information */
 	struct stm8_common *stm8 = target_to_stm8(target);
 
-	if (num >= STM8_NUM_REGS)
-		return ERROR_COMMAND_SYNTAX_ERROR;
+	if (num >= STM8_NUM_REGS) {
+		LOG_ERROR("BUG: not existing register %u", num);
+		return ERROR_FAIL;
+	}
 
 	reg_value = stm8->core_regs[num];
 	LOG_DEBUG("read core reg %i value 0x%" PRIx32, num, reg_value);
@@ -1188,8 +1187,10 @@ static int stm8_write_core_reg(struct target *target, unsigned int num)
 	/* get pointers to arch-specific information */
 	struct stm8_common *stm8 = target_to_stm8(target);
 
-	if (num >= STM8_NUM_REGS)
-		return ERROR_COMMAND_SYNTAX_ERROR;
+	if (num >= STM8_NUM_REGS) {
+		LOG_ERROR("BUG: not existing register %u", num);
+		return ERROR_FAIL;
+	}
 
 	reg_value = buf_get_u32(stm8->core_cache->reg_list[num].value, 0, 32);
 	stm8->core_regs[num] = reg_value;
@@ -1907,13 +1908,13 @@ static int stm8_run_algorithm(struct target *target, int num_mem_params,
 
 		if (!reg) {
 			LOG_ERROR("BUG: register '%s' not found", reg_params[i].reg_name);
-			return ERROR_COMMAND_SYNTAX_ERROR;
+			return ERROR_FAIL;
 		}
 
 		if (reg_params[i].size != 32) {
 			LOG_ERROR("BUG: register '%s' size doesn't match reg_params[i].size",
 					reg_params[i].reg_name);
-			return ERROR_COMMAND_SYNTAX_ERROR;
+			return ERROR_FAIL;
 		}
 
 		stm8_set_core_reg(reg, reg_params[i].value);
@@ -1941,13 +1942,13 @@ static int stm8_run_algorithm(struct target *target, int num_mem_params,
 			if (!reg) {
 				LOG_ERROR("BUG: register '%s' not found",
 						reg_params[i].reg_name);
-				return ERROR_COMMAND_SYNTAX_ERROR;
+				return ERROR_FAIL;
 			}
 
 			if (reg_params[i].size != 32) {
 				LOG_ERROR("BUG: register '%s' size doesn't match reg_params[i].size",
 						reg_params[i].reg_name);
-				return ERROR_COMMAND_SYNTAX_ERROR;
+				return ERROR_FAIL;
 			}
 
 			buf_set_u32(reg_params[i].value,

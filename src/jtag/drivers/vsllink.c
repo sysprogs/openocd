@@ -208,29 +208,15 @@ static int vsllink_execute_queue(struct jtag_command *cmd_queue)
 	return vsllink_tap_execute();
 }
 
-static int vsllink_speed(int speed)
+static int vsllink_set_speed(unsigned int speed_khz)
 {
 	if (swd_mode) {
-		vsllink_swd_frequency(speed * 1000);
+		vsllink_swd_frequency(speed_khz * 1000);
 		return ERROR_OK;
 	}
 
-	versaloon_interface.adaptors.jtag_raw.config(0, (uint16_t)speed);
+	versaloon_interface.adaptors.jtag_raw.config(0, (uint16_t)speed_khz);
 	return versaloon_interface.adaptors.peripheral_commit();
-}
-
-static int vsllink_khz(int khz, int *jtag_speed)
-{
-	*jtag_speed = khz;
-
-	return ERROR_OK;
-}
-
-static int vsllink_speed_div(int jtag_speed, int *khz)
-{
-	*khz = jtag_speed;
-
-	return ERROR_OK;
 }
 
 static void vsllink_free_buffer(void)
@@ -723,27 +709,51 @@ static int vsllink_swd_switch_seq(enum swd_special_seq seq)
 		versaloon_interface.adaptors.swd.seqout(0, swd_seq_jtag_to_swd,
 				swd_seq_jtag_to_swd_len);
 		break;
+	case JTAG_TO_DORMANT:
+		LOG_DEBUG("JTAG-to-DORMANT");
+		versaloon_interface.adaptors.swd.seqout(0, swd_seq_jtag_to_dormant,
+				swd_seq_jtag_to_dormant_len);
+		break;
 	case SWD_TO_JTAG:
 		LOG_DEBUG("SWD-to-JTAG");
 		versaloon_interface.adaptors.swd.seqout(0, swd_seq_swd_to_jtag,
 				swd_seq_swd_to_jtag_len);
 		break;
+	case SWD_TO_DORMANT:
+		LOG_DEBUG("SWD-to-DORMANT");
+		versaloon_interface.adaptors.swd.seqout(0, swd_seq_swd_to_dormant,
+				swd_seq_swd_to_dormant_len);
+		break;
+	case DORMANT_TO_SWD:
+		LOG_DEBUG("DORMANT-to-SWD");
+		versaloon_interface.adaptors.swd.seqout(0, swd_seq_dormant_to_swd,
+				swd_seq_dormant_to_swd_len);
+		break;
+	case DORMANT_TO_JTAG:
+		LOG_DEBUG("DORMANT-to-JTAG");
+		versaloon_interface.adaptors.swd.seqout(0, swd_seq_dormant_to_jtag,
+				swd_seq_dormant_to_jtag_len);
+		break;
 	default:
 		LOG_ERROR("Sequence %d not supported", seq);
-		return ERROR_FAIL;
+		return ERROR_NOT_IMPLEMENTED;
 	}
 
 	return ERROR_OK;
 }
 
-static void vsllink_swd_read_reg(uint8_t cmd, uint32_t *value, uint32_t ap_delay_clk)
+static int vsllink_swd_read_reg(uint8_t cmd, uint32_t *value, uint32_t ap_delay_clk)
 {
 	versaloon_interface.adaptors.swd.transact(0, cmd, value, NULL);
+
+	return ERROR_OK;	/* TODO: return error instead of queuing it */
 }
 
-static void vsllink_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk)
+static int vsllink_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk)
 {
 	versaloon_interface.adaptors.swd.transact(0, cmd, &value, NULL);
+
+	return ERROR_OK;	/* TODO: return error instead of queuing it */
 }
 
 static int vsllink_swd_run_queue(void)
@@ -935,9 +945,7 @@ struct adapter_driver vsllink_adapter_driver = {
 	.init = vsllink_init,
 	.quit = vsllink_quit,
 	.reset = vsllink_reset,
-	.speed = vsllink_speed,
-	.khz = vsllink_khz,
-	.speed_div = vsllink_speed_div,
+	.set_speed = vsllink_set_speed,
 
 	.jtag_ops = &vsllink_interface,
 	.swd_ops = &vsllink_swd_driver,

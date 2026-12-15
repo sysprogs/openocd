@@ -305,6 +305,10 @@ struct adiv5_ap {
 	 */
 	uint32_t memaccess_tck;
 
+	/* true if memaccess_tck was set by the user with "dap memaccess" and
+	 * must not be replaced by the default of a target */
+	bool memaccess_tck_configured;
+
 	/* Size of TAR autoincrement block, ARM ADI Specification requires at least 10 bits */
 	uint32_t tar_autoincr_block;
 
@@ -382,9 +386,6 @@ struct adiv5_dap {
 	 */
 	bool select_dpbanksel_valid;
 
-	/* information about current pending SWjDP-AHBAP transaction */
-	uint8_t  ack;
-
 	/**
 	 * Holds the pointer to the destination word for the last queued read,
 	 * for use with posted AP read sequence optimization.
@@ -416,6 +417,9 @@ struct adiv5_dap {
 	/** Flag saying whether to ignore the syspwrupack flag in DAP. Some devices
 	 *  do not set this bit until later in the bringup sequence */
 	bool ignore_syspwrupack;
+
+	/** Clear the debug and system power-up requests when OpenOCD exits */
+	bool power_down_on_exit;
 
 	/** Value to select DP in SWD multidrop mode or DP_TARGETSEL_INVALID */
 	uint32_t multidrop_targetsel;
@@ -727,6 +731,7 @@ int mem_ap_write_buf_noincr(struct adiv5_ap *ap,
 /* Initialisation of the debug system, power domains and registers */
 int dap_dp_init(struct adiv5_dap *dap);
 int dap_dp_init_or_reconnect(struct adiv5_dap *dap);
+int dap_dp_power_down(struct adiv5_dap *dap);
 int mem_ap_init(struct adiv5_ap *ap);
 
 /* Invalidate cached DP select and cached TAR and CSW of all APs */
@@ -762,6 +767,16 @@ struct adiv5_ap *dap_get_config_ap(struct adiv5_dap *dap, uint64_t ap_num);
 
 /* Decrement AP refcount and release the AP when refcount reaches zero */
 int dap_put_ap(struct adiv5_ap *ap);
+
+/**
+ * Set the default memaccess delay of a MEM-AP, unless the user has set
+ * it with "dap memaccess".
+ */
+static inline void dap_set_default_memaccess_tck(struct adiv5_ap *ap, uint32_t tck)
+{
+	if (!ap->memaccess_tck_configured)
+		ap->memaccess_tck = tck;
+}
 
 /** Check if SWD multidrop configuration is valid */
 static inline bool dap_is_multidrop(struct adiv5_dap *dap)

@@ -89,13 +89,13 @@
 #define JTAG_MODE_ALT (LSB_FIRST | NEG_EDGE_IN | NEG_EDGE_OUT)
 #define SWD_MODE (LSB_FIRST | POS_EDGE_IN | NEG_EDGE_OUT)
 
-static char *ftdi_device_desc;
 static uint8_t ftdi_channel;
 static uint8_t ftdi_jtag_mode = JTAG_MODE;
 
 static bool swd_mode;
 
 #if BUILD_FTDI_CJTAG == 1
+#define FTDI_BITBANG_USE_FLUSH -8
 #define ESCAPE_SEQ_OAC_BIT2 28
 
 static void cjtag_reset_online_activate(void);
@@ -128,11 +128,6 @@ static bool oscan1_mode;
 static bool jscan3_mode;
 #endif
 
-#define MAX_USB_IDS 8
-/* vid = pid = 0 marks the end of the list */
-static uint16_t ftdi_vid[MAX_USB_IDS + 1] = { 0 };
-static uint16_t ftdi_pid[MAX_USB_IDS + 1] = { 0 };
-
 static struct mpsse_ctx *mpsse_ctx;
 
 struct signal {
@@ -163,6 +158,16 @@ static uint16_t output;
 static uint16_t direction;
 static uint16_t jtag_output_init;
 static uint16_t jtag_direction_init;
+
+enum ftdi_exit_mode {
+	FTDI_EXIT_NO_CHANGE,	/* zero, so it is the default */
+	FTDI_EXIT_INIT,
+	FTDI_EXIT_VALUES,
+};
+
+static enum ftdi_exit_mode exit_mode;
+static uint16_t exit_output;
+static uint16_t exit_direction;
 
 static int ftdi_swd_switch_seq(enum swd_special_seq seq);
 
@@ -338,50 +343,40 @@ static void move_to_state(enum tap_state goal_state)
 		ftdi_jtag_mode);
 }
 
-static int ftdi_speed(int speed)
+static int ftdi_set_speed(unsigned int speed_hz)
 {
 	int retval;
-	retval = mpsse_set_frequency(mpsse_ctx, speed);
+	retval = mpsse_set_frequency(mpsse_ctx, speed_hz);
 
 	if (retval < 0) {
 		LOG_ERROR("couldn't set FTDI TCK speed");
 		return retval;
 	}
 
-	if (!swd_mode && speed >= 10000000 && ftdi_jtag_mode != JTAG_MODE_ALT)
+	if (!swd_mode && speed_hz >= 10000000 && ftdi_jtag_mode != JTAG_MODE_ALT)
 		LOG_INFO("ftdi: if you experience problems at higher adapter clocks, try "
 			 "the command \"ftdi tdo_sample_edge falling\"");
 	return ERROR_OK;
 }
 
-static int ftdi_speed_div(int speed, int *khz)
+static int ftdi_get_real_speed(unsigned int speed_hz, unsigned int *khz)
 {
-	*khz = speed / 1000;
+	*khz = speed_hz / 1000;
 	return ERROR_OK;
 }
 
-static int ftdi_khz(int khz, int *jtag_speed)
+static int ftdi_convert_speed(unsigned int khz, unsigned int *speed_hz)
 {
 	if (khz == 0 && !mpsse_is_high_speed(mpsse_ctx)) {
 		LOG_DEBUG("RCLK not supported");
 		return ERROR_FAIL;
 	}
 
-	*jtag_speed = khz * 1000;
+	*speed_hz = khz * 1000;
 	return ERROR_OK;
 }
 
-static void ftdi_end_state(enum tap_state state)
-{
-	if (tap_is_state_stable(state))
-		tap_set_end_state(state);
-	else {
-		LOG_ERROR("BUG: %s is not a stable end state", tap_state_name(state));
-		exit(-1);
-	}
-}
-
-static void ftdi_execute_runtest(struct jtag_command *cmd)
+static int ftdi_execute_runtest(struct jtag_command *cmd)
 {
 	uint8_t zero = 0;
 
@@ -401,7 +396,9 @@ static void ftdi_execute_runtest(struct jtag_command *cmd)
 		i -= this_len;
 	}
 
-	ftdi_end_state(cmd->cmd.runtest->end_state);
+	int retval = tap_set_end_state_stable(cmd->cmd.runtest->end_state);
+	if (retval != ERROR_OK)
+		return retval;
 
 	if (tap_get_state() != tap_get_end_state())
 		move_to_state(tap_get_end_state());
@@ -409,25 +406,30 @@ static void ftdi_execute_runtest(struct jtag_command *cmd)
 	LOG_DEBUG_IO("runtest: %u, end in %s",
 		cmd->cmd.runtest->num_cycles,
 		tap_state_name(tap_get_end_state()));
+	return ERROR_OK;
 }
 
-static void ftdi_execute_statemove(struct jtag_command *cmd)
+static int ftdi_execute_statemove(struct jtag_command *cmd)
 {
 	LOG_DEBUG_IO("statemove end in %s",
 		tap_state_name(cmd->cmd.statemove->end_state));
 
-	ftdi_end_state(cmd->cmd.statemove->end_state);
+	int retval = tap_set_end_state_stable(cmd->cmd.statemove->end_state);
+	if (retval != ERROR_OK)
+		return retval;
 
 	/* shortest-path move to desired end state */
 	if (tap_get_state() != tap_get_end_state() || tap_get_end_state() == TAP_RESET)
 		move_to_state(tap_get_end_state());
+
+	return ERROR_OK;
 }
 
 /**
  * Clock a bunch of TMS (or SWDIO) transitions, to change the JTAG
  * (or SWD) state machine. REVISIT: Not the best method, perhaps.
  */
-static void ftdi_execute_tms(struct jtag_command *cmd)
+static int ftdi_execute_tms(struct jtag_command *cmd)
 {
 	LOG_DEBUG_IO("TMS: %u bits", cmd->cmd.tms->num_bits);
 
@@ -438,9 +440,10 @@ static void ftdi_execute_tms(struct jtag_command *cmd)
 		cmd->cmd.tms->num_bits,
 		false,
 		ftdi_jtag_mode);
+	return ERROR_OK;
 }
 
-static void ftdi_execute_pathmove(struct jtag_command *cmd)
+static int ftdi_execute_pathmove(struct jtag_command *cmd)
 {
 	enum tap_state *path = cmd->cmd.pathmove->path;
 	unsigned int num_states  = cmd->cmd.pathmove->num_states;
@@ -472,7 +475,7 @@ static void ftdi_execute_pathmove(struct jtag_command *cmd)
 				"TAP state transition",
 				tap_state_name(tap_get_state()),
 				tap_state_name(path[state_count]));
-			exit(-1);
+			return ERROR_JTAG_TRANSITION_INVALID;
 		}
 
 		tap_set_state(path[state_count]);
@@ -489,9 +492,10 @@ static void ftdi_execute_pathmove(struct jtag_command *cmd)
 		}
 	}
 	tap_set_end_state(tap_get_state());
+	return ERROR_OK;
 }
 
-static void ftdi_execute_scan(struct jtag_command *cmd)
+static int ftdi_execute_scan(struct jtag_command *cmd)
 {
 	LOG_DEBUG_IO("%s type:%d", cmd->cmd.scan->ir_scan ? "IRSCAN" : "DRSCAN",
 		jtag_scan_type(cmd->cmd.scan));
@@ -505,7 +509,7 @@ static void ftdi_execute_scan(struct jtag_command *cmd)
 
 	if (!cmd->cmd.scan->num_fields) {
 		LOG_DEBUG_IO("empty scan, doing nothing");
-		return;
+		return ERROR_OK;
 	}
 
 	if (cmd->cmd.scan->ir_scan) {
@@ -516,7 +520,9 @@ static void ftdi_execute_scan(struct jtag_command *cmd)
 			move_to_state(TAP_DRSHIFT);
 	}
 
-	ftdi_end_state(cmd->cmd.scan->end_state);
+	int retval = tap_set_end_state_stable(cmd->cmd.scan->end_state);
+	if (retval != ERROR_OK)
+		return retval;
 
 	struct scan_field *field = cmd->cmd.scan->fields;
 	unsigned int scan_size = 0;
@@ -591,6 +597,7 @@ static void ftdi_execute_scan(struct jtag_command *cmd)
 	LOG_DEBUG_IO("%s scan, %i bits, end in %s",
 		(cmd->cmd.scan->ir_scan) ? "IR" : "DR", scan_size,
 		tap_state_name(tap_get_end_state()));
+	return ERROR_OK;
 }
 
 static int ftdi_reset(int trst, int srst)
@@ -631,18 +638,21 @@ static int ftdi_reset(int trst, int srst)
 	return mpsse_flush(mpsse_ctx);
 }
 
-static void ftdi_execute_sleep(struct jtag_command *cmd)
+static int ftdi_execute_sleep(struct jtag_command *cmd)
 {
 	LOG_DEBUG_IO("sleep %" PRIu32, cmd->cmd.sleep->us);
 
-	mpsse_flush(mpsse_ctx);
+	int retval = mpsse_flush(mpsse_ctx);
+	if (retval != ERROR_OK)
+		return retval;
 	jtag_sleep(cmd->cmd.sleep->us);
 	LOG_DEBUG_IO("sleep %" PRIu32 " usec while in %s",
 		cmd->cmd.sleep->us,
 		tap_state_name(tap_get_state()));
+	return ERROR_OK;
 }
 
-static void ftdi_execute_stableclocks(struct jtag_command *cmd)
+static int ftdi_execute_stableclocks(struct jtag_command *cmd)
 {
 	/* this is only allowed while in a stable state.  A check for a stable
 	 * state was done in jtag_add_clocks()
@@ -664,44 +674,45 @@ static void ftdi_execute_stableclocks(struct jtag_command *cmd)
 	LOG_DEBUG_IO("clocks %u while in %s",
 		cmd->cmd.stableclocks->num_cycles,
 		tap_state_name(tap_get_state()));
+	return ERROR_OK;
 }
 
-static void ftdi_execute_command(struct jtag_command *cmd)
+static int ftdi_execute_command(struct jtag_command *cmd)
 {
 	switch (cmd->type) {
 #if BUILD_FTDI_CJTAG == 1
+	/* TODO: Remove!
+	 * This is actually dead code because ftdi implements .reset in
+	 * struct adapter_driver and therefore JTAG_RESET is not queued */
 	case JTAG_RESET:
 		if (cmd->cmd.reset->trst)
 			cjtag_reset_online_activate(); /* put the target (back) into selected cJTAG mode */
-		break;
+		return ERROR_OK;
 #endif
 	case JTAG_RUNTEST:
-		ftdi_execute_runtest(cmd);
-		break;
+		return ftdi_execute_runtest(cmd);
 	case JTAG_TLR_RESET:
 #if BUILD_FTDI_CJTAG == 1
-		cjtag_reset_online_activate(); /* put the target (back) into selected cJTAG mode */
+		if (oscan1_mode || jscan3_mode) {
+			/* put the target (back) into selected cJTAG mode */
+			cjtag_reset_online_activate();
+			return ERROR_OK;
+		}
 #endif
-		ftdi_execute_statemove(cmd);
-		break;
+		return ftdi_execute_statemove(cmd);
 	case JTAG_PATHMOVE:
-		ftdi_execute_pathmove(cmd);
-		break;
+		return ftdi_execute_pathmove(cmd);
 	case JTAG_SCAN:
-		ftdi_execute_scan(cmd);
-		break;
+		return ftdi_execute_scan(cmd);
 	case JTAG_SLEEP:
-		ftdi_execute_sleep(cmd);
-		break;
+		return ftdi_execute_sleep(cmd);
 	case JTAG_STABLECLOCKS:
-		ftdi_execute_stableclocks(cmd);
-		break;
+		return ftdi_execute_stableclocks(cmd);
 	case JTAG_TMS:
-		ftdi_execute_tms(cmd);
-		break;
+		return ftdi_execute_tms(cmd);
 	default:
 		LOG_ERROR("BUG: unknown JTAG command type encountered: %d", cmd->type);
-		break;
+		return ERROR_JTAG_QUEUE_FAILED;
 	}
 }
 
@@ -712,19 +723,24 @@ static int ftdi_execute_queue(struct jtag_command *cmd_queue)
 	if (led)
 		ftdi_set_signal(led, '1');
 
+	int retval = ERROR_OK;
 	for (struct jtag_command *cmd = cmd_queue; cmd; cmd = cmd->next) {
 		/* fill the write buffer with the desired command */
-		ftdi_execute_command(cmd);
+		retval = ftdi_execute_command(cmd);
+		if (retval != ERROR_OK)
+			break;
 	}
 
 	if (led)
 		ftdi_set_signal(led, '0');
 
-	int retval = mpsse_flush(mpsse_ctx);
-	if (retval != ERROR_OK)
-		LOG_ERROR("error while flushing MPSSE queue: %d", retval);
+	int retval2 = mpsse_flush(mpsse_ctx);
+	if (retval2 != ERROR_OK)
+		LOG_ERROR("error while flushing MPSSE queue: %d", retval2);
 
-	return retval;
+	if (retval != ERROR_OK)
+		return retval;
+	return retval2;
 }
 
 static int ftdi_initialize(void)
@@ -734,13 +750,14 @@ static int ftdi_initialize(void)
 	else
 		LOG_DEBUG("ftdi interface using shortest path jtag state transitions");
 
-	if (!ftdi_vid[0] && !ftdi_pid[0]) {
-		LOG_ERROR("Please specify ftdi vid_pid");
+	if (!adapter_usb_get_vids()[0] && !adapter_usb_get_pids()[0]) {
+		LOG_ERROR("Please specify 'adapter usb vid_pid'");
 		return ERROR_JTAG_INIT_FAILED;
 	}
 
-	mpsse_ctx = mpsse_open(ftdi_vid, ftdi_pid, ftdi_device_desc,
-				adapter_get_required_serial(), adapter_usb_get_location(), ftdi_channel);
+	mpsse_ctx = mpsse_open(adapter_usb_get_vids(), adapter_usb_get_pids(),
+		adapter_usb_get_product_name(), adapter_get_required_serial(),
+		adapter_usb_get_location(), ftdi_channel);
 	if (!mpsse_ctx)
 		return ERROR_JTAG_INIT_FAILED;
 
@@ -785,6 +802,18 @@ static int ftdi_initialize(void)
 
 static int ftdi_quit(void)
 {
+	int retval = ERROR_OK;
+
+	/* Leave the pins in the state set with 'ftdi layout_exit' */
+	if (exit_mode != FTDI_EXIT_NO_CHANGE) {
+		uint16_t out = exit_mode == FTDI_EXIT_INIT ? jtag_output_init : exit_output;
+		uint16_t dir = exit_mode == FTDI_EXIT_INIT ? jtag_direction_init : exit_direction;
+
+		mpsse_set_data_bits_low_byte(mpsse_ctx, out & 0xff, dir & 0xff);
+		mpsse_set_data_bits_high_byte(mpsse_ctx, out >> 8, dir >> 8);
+		retval = mpsse_flush(mpsse_ctx);
+	}
+
 	mpsse_close(mpsse_ctx);
 
 	struct signal *sig = signals;
@@ -795,11 +824,9 @@ static int ftdi_quit(void)
 		sig = next;
 	}
 
-	free(ftdi_device_desc);
-
 	free(swd_cmd_queue);
 
-	return ERROR_OK;
+	return retval;
 }
 
 #if BUILD_FTDI_CJTAG == 1
@@ -893,17 +920,37 @@ static void oscan1_mpsse_clock_tms_cs(struct mpsse_ctx *ctx, const uint8_t *out,
 }
 
 static void oscan1_mpsse_clock_tms_cs_out(struct mpsse_ctx *ctx, const uint8_t *out, unsigned int out_offset,
-			   unsigned int length, bool tdi, uint8_t mode)
+					   unsigned int length, bool tdi, uint8_t mode)
 {
 	oscan1_mpsse_clock_tms_cs(ctx, out, out_offset, 0, 0, length, tdi, mode);
 }
 
-static void cjtag_set_tck_tms_tdi(struct signal *tck, char tckvalue, struct signal *tms,
-				   char tmsvalue, struct signal *tdi, char tdivalue)
+static int cjtag_set_tck_tms(bool tckc_value,
+								struct signal *tmsc_out, char tmsc_out_value,
+								int bitbang_divisor)
 {
-	ftdi_set_signal(tms, tmsvalue);
-	ftdi_set_signal(tdi, tdivalue);
-	ftdi_set_signal(tck, tckvalue);
+	int retval = ftdi_set_signal(tmsc_out, tmsc_out_value);
+	if (retval != ERROR_OK)
+		return retval;
+
+	// TCKC (TCK) is fixed at BIT(0) of low byte
+	if (tckc_value)
+		output |= BIT(0);
+	else
+		output &= ~BIT(0);
+
+	/* We cannot use MPSSE clocked data shifts with fixed TCKC output.
+	 * Make a coarse timing by repeating MPSSE commands - MPSSE of FT232H
+	 * executes a sequence of 'set data bits' commands at 5 MHz.
+	 * Using flush slows it down to ~11 kHz at USB HS */
+	do {
+		mpsse_set_data_bits_low_byte(mpsse_ctx, output & 0xff, direction & 0xff);
+	} while (--bitbang_divisor > 1);
+
+	if (bitbang_divisor > FTDI_BITBANG_USE_FLUSH)
+		return ERROR_OK;
+
+	return mpsse_flush(mpsse_ctx);
 }
 
 static void cjtag_reset_online_activate(void)
@@ -912,7 +959,6 @@ static void cjtag_reset_online_activate(void)
 	non-activated state. Escape sequences are needed to bring the
 	TAP online and activated into the desired working mode. */
 
-	struct signal *tck = find_signal_by_name("TCK");
 	struct signal *tdi = find_signal_by_name("TDI");
 	struct signal *tms = find_signal_by_name("TMS");
 	struct signal *tdo = find_signal_by_name("TDO");
@@ -1040,11 +1086,6 @@ static void cjtag_reset_online_activate(void)
 		return;
 	}
 
-	if (!tck) {
-		LOG_ERROR("Can't run cJTAG online/activate escape sequences: TCK signal is not defined");
-		return;
-	}
-
 	if (!tdi) {
 		LOG_ERROR("Can't run cJTAG online/activate escape sequences: TDI signal is not defined");
 		return;
@@ -1070,9 +1111,14 @@ static void cjtag_reset_online_activate(void)
 	if (tmsc_en)
 		tms = tmsc_en;
 
+	// TMSC is enabled during whole sequence
+	ftdi_set_signal(tms, '1');
+
+	int divisor = DIV_ROUND_UP(MPSSE_CMDS_PER_MSEC, adapter_get_speed_khz());
+
 	/* Send the sequence to the adapter */
 	for (size_t i = 0; i < ARRAY_SIZE(sequence); i++)
-		cjtag_set_tck_tms_tdi(tck, sequence[i].tck, tms, sequence[i].tms, tdi, sequence[i].tdi);
+		cjtag_set_tck_tms(sequence[i].tck == '1', tdi, sequence[i].tdi, divisor);
 
 	/* If JScan3 mode, configure cJTAG adapter to 4-wire */
 	if (jscan3_mode)
@@ -1081,18 +1127,6 @@ static void cjtag_reset_online_activate(void)
 	ftdi_get_signal(tdo, &tdovalue);  /* Just to force a flush */
 }
 #endif /* #if BUILD_FTDI_CJTAG == 1 */
-
-COMMAND_HANDLER(ftdi_handle_device_desc_command)
-{
-	if (CMD_ARGC == 1) {
-		free(ftdi_device_desc);
-		ftdi_device_desc = strdup(CMD_ARGV[0]);
-	} else {
-		LOG_ERROR("expected exactly one argument to ftdi device_desc <description>");
-	}
-
-	return ERROR_OK;
-}
 
 COMMAND_HANDLER(ftdi_handle_channel_command)
 {
@@ -1111,6 +1145,27 @@ COMMAND_HANDLER(ftdi_handle_layout_init_command)
 
 	COMMAND_PARSE_NUMBER(u16, CMD_ARGV[0], jtag_output_init);
 	COMMAND_PARSE_NUMBER(u16, CMD_ARGV[1], jtag_direction_init);
+
+	return ERROR_OK;
+}
+
+COMMAND_HANDLER(ftdi_handle_layout_exit_command)
+{
+	if (CMD_ARGC == 1 && !strcmp(CMD_ARGV[0], "no-change")) {
+		exit_mode = FTDI_EXIT_NO_CHANGE;
+	} else if (CMD_ARGC == 1 && !strcmp(CMD_ARGV[0], "init")) {
+		exit_mode = FTDI_EXIT_INIT;
+	} else if (CMD_ARGC == 2) {
+		uint16_t data, dir;
+
+		COMMAND_PARSE_NUMBER(u16, CMD_ARGV[0], data);
+		COMMAND_PARSE_NUMBER(u16, CMD_ARGV[1], dir);
+		exit_output = data;
+		exit_direction = dir;
+		exit_mode = FTDI_EXIT_VALUES;
+	} else {
+		return ERROR_COMMAND_SYNTAX_ERROR;
+	}
 
 	return ERROR_OK;
 }
@@ -1240,36 +1295,6 @@ COMMAND_HANDLER(ftdi_handle_get_signal_command)
 	return ERROR_OK;
 }
 
-COMMAND_HANDLER(ftdi_handle_vid_pid_command)
-{
-	if (CMD_ARGC > MAX_USB_IDS * 2) {
-		LOG_WARNING("ignoring extra IDs in ftdi vid_pid "
-			"(maximum is %d pairs)", MAX_USB_IDS);
-		CMD_ARGC = MAX_USB_IDS * 2;
-	}
-	if (CMD_ARGC < 2 || (CMD_ARGC & 1)) {
-		LOG_WARNING("incomplete ftdi vid_pid configuration directive");
-		if (CMD_ARGC < 2)
-			return ERROR_COMMAND_SYNTAX_ERROR;
-		/* remove the incomplete trailing id */
-		CMD_ARGC -= 1;
-	}
-
-	unsigned int i;
-	for (i = 0; i < CMD_ARGC; i += 2) {
-		COMMAND_PARSE_NUMBER(u16, CMD_ARGV[i], ftdi_vid[i >> 1]);
-		COMMAND_PARSE_NUMBER(u16, CMD_ARGV[i + 1], ftdi_pid[i >> 1]);
-	}
-
-	/*
-	 * Explicitly terminate, in case there are multiples instances of
-	 * ftdi vid_pid.
-	 */
-	ftdi_vid[i >> 1] = ftdi_pid[i >> 1] = 0;
-
-	return ERROR_OK;
-}
-
 COMMAND_HANDLER(ftdi_handle_tdo_sample_edge_command)
 {
 	const struct nvp *n;
@@ -1321,13 +1346,6 @@ COMMAND_HANDLER(ftdi_handle_jscan3_mode_command)
 
 static const struct command_registration ftdi_subcommand_handlers[] = {
 	{
-		.name = "device_desc",
-		.handler = &ftdi_handle_device_desc_command,
-		.mode = COMMAND_CONFIG,
-		.help = "set the USB device description of the FTDI device",
-		.usage = "description_string",
-	},
-	{
 		.name = "channel",
 		.handler = &ftdi_handle_channel_command,
 		.mode = COMMAND_CONFIG,
@@ -1341,6 +1359,13 @@ static const struct command_registration ftdi_subcommand_handlers[] = {
 		.help = "initialize the FTDI GPIO signals used "
 			"to control output-enables and reset signals",
 		.usage = "data direction",
+	},
+	{
+		.name = "layout_exit",
+		.handler = &ftdi_handle_layout_exit_command,
+		.mode = COMMAND_CONFIG,
+		.help = "set the FTDI GPIO data and direction written when the adapter is closed",
+		.usage = "(data direction)|init|no-change",
 	},
 	{
 		.name = "layout_signal",
@@ -1363,13 +1388,6 @@ static const struct command_registration ftdi_subcommand_handlers[] = {
 		.mode = COMMAND_EXEC,
 		.help = "read the value of a layout-specific signal",
 		.usage = "name",
-	},
-	{
-		.name = "vid_pid",
-		.handler = &ftdi_handle_vid_pid_command,
-		.mode = COMMAND_CONFIG,
-		.help = "the vendor ID and product ID of the FTDI device",
-		.usage = "(vid pid)*",
 	},
 	{
 		.name = "tdo_sample_edge",
@@ -1599,16 +1617,20 @@ static void ftdi_swd_queue_cmd(uint8_t cmd, uint32_t *dst, uint32_t data, uint32
 
 }
 
-static void ftdi_swd_read_reg(uint8_t cmd, uint32_t *value, uint32_t ap_delay_clk)
+static int ftdi_swd_read_reg(uint8_t cmd, uint32_t *value, uint32_t ap_delay_clk)
 {
 	assert(cmd & SWD_CMD_RNW);
 	ftdi_swd_queue_cmd(cmd, value, 0, ap_delay_clk);
+
+	return ERROR_OK;	/* TODO: return error instead of queuing it */
 }
 
-static void ftdi_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk)
+static int ftdi_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk)
 {
 	assert(!(cmd & SWD_CMD_RNW));
 	ftdi_swd_queue_cmd(cmd, NULL, value, ap_delay_clk);
+
+	return ERROR_OK;	/* TODO: return error instead of queuing it */
 }
 
 static int ftdi_swd_switch_seq(enum swd_special_seq seq)
@@ -1651,7 +1673,7 @@ static int ftdi_swd_switch_seq(enum swd_special_seq seq)
 		break;
 	default:
 		LOG_ERROR("Sequence %d not supported", seq);
-		return ERROR_FAIL;
+		return ERROR_NOT_IMPLEMENTED;
 	}
 
 	return ERROR_OK;
@@ -1679,9 +1701,9 @@ struct adapter_driver ftdi_adapter_driver = {
 	.init = ftdi_initialize,
 	.quit = ftdi_quit,
 	.reset = ftdi_reset,
-	.speed = ftdi_speed,
-	.khz = ftdi_khz,
-	.speed_div = ftdi_speed_div,
+	.convert_speed = ftdi_convert_speed,
+	.set_speed = ftdi_set_speed,
+	.get_real_speed = ftdi_get_real_speed,
 
 	.jtag_ops = &ftdi_interface,
 	.swd_ops = &ftdi_swd,

@@ -111,6 +111,9 @@ endif
 if ESP_USB_JTAG
 DRIVERFILES += %D%/esp_usb_jtag.c
 endif
+if EUD
+DRIVERFILES += %D%/eud.c
+endif
 if USBPROG
 DRIVERFILES += %D%/usbprog.c
 endif
@@ -216,6 +219,9 @@ endif
 if CH347
 DRIVERFILES += %D%/ch347.c
 endif
+if CKLINK
+DRIVERFILES += %D%/cklink.c
+endif
 if XVC
 DRIVERFILES += %D%/xvc.c
 endif
@@ -225,6 +231,7 @@ DRIVERHEADERS = \
 	%D%/bitq.h \
 	%D%/libftdi_helper.h \
 	%D%/libusb_helper.h \
+	%D%/linuxgpiod.h \
 	%D%/cmsis_dap.h \
 	%D%/minidriver_imp.h \
 	%D%/mpsse.h \

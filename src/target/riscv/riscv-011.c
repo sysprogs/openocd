@@ -5,13 +5,12 @@
  * spec, but SiFive made some silicon that uses it.
  */
 
-#include <assert.h>
-#include <stdlib.h>
-#include <time.h>
-
 #ifdef HAVE_CONFIG_H
 #include "config.h"
 #endif
+
+#include <assert.h>
+#include <stdlib.h>
 
 #include "riscv-011.h"
 
@@ -28,6 +27,7 @@
 #include "riscv-011_reg.h"
 #include "gdb_regs.h"
 #include "field_helpers.h"
+#include <helper/bits.h>
 
 /**
  * Since almost everything can be accomplish by scanning the dbus register, all
@@ -83,6 +83,16 @@ static int handle_halt(struct target *target, bool announce);
 #define CSR_BPCONTROL_M			(1<<6)
 #define CSR_BPCONTROL_BPMATCH	(0xf<<7)
 #define CSR_BPCONTROL_BPACTION	(0xff<<11)
+
+/*
+ * dcsr field masks from debug version 0.11. The regenerated encoding.h
+ * matches the Debug Spec 1.0 dcsr layout and no longer defines these fields.
+ * The 0.11 backend still needs the older layout, so keep them locally.
+ */
+#define DCSR_NDRESET		BIT(29)
+#define DCSR_FULLRESET		BIT(28)
+#define DCSR_EBREAKH		BIT(14)
+#define DCSR_HALT		BIT(3)
 
 #define DEBUG_ROM_START		0x800
 #define DEBUG_ROM_RESUME	(DEBUG_ROM_START + 4)
@@ -724,7 +734,7 @@ static int read_bits(struct target *target, bits_t *result)
 
 static int wait_for_debugint_clear(struct target *target, bool ignore_first)
 {
-	time_t start = time(NULL);
+	int64_t then = timeval_ms() + 1000 * riscv_get_command_timeout_sec();
 	if (ignore_first) {
 		/* Throw away the results of the first read, since they'll contain the
 		 * result of the read that happened just before debugint was set.
@@ -742,7 +752,7 @@ static int wait_for_debugint_clear(struct target *target, bool ignore_first)
 
 		if (!bits.interrupt)
 			return ERROR_OK;
-		if (time(NULL) - start > riscv_get_command_timeout_sec()) {
+		if (timeval_ms() > then) {
 			LOG_ERROR("Timed out waiting for debug int to clear."
 				  "Increase timeout with riscv set_command_timeout_sec.");
 			return ERROR_FAIL;
@@ -1022,14 +1032,14 @@ static void dram_write_jump(struct target *target, unsigned int index,
 
 static int wait_for_state(struct target *target, enum target_state state)
 {
-	time_t start = time(NULL);
+	int64_t then = timeval_ms() + 1000 * riscv_get_command_timeout_sec();
 	while (1) {
 		int result = riscv011_poll(target);
 		if (result != ERROR_OK)
 			return result;
 		if (target->state == state)
 			return ERROR_OK;
-		if (time(NULL) - start > riscv_get_command_timeout_sec()) {
+		if (timeval_ms() > then) {
 			LOG_ERROR("Timed out waiting for state %d. "
 				  "Increase timeout with riscv set_command_timeout_sec.", state);
 			return ERROR_FAIL;
@@ -1189,14 +1199,14 @@ static int full_step(struct target *target, bool announce)
 	int result = execute_resume(target, true);
 	if (result != ERROR_OK)
 		return result;
-	time_t start = time(NULL);
+	int64_t then = timeval_ms() + 1000 * riscv_get_command_timeout_sec();
 	while (1) {
 		result = poll_target(target, announce);
 		if (result != ERROR_OK)
 			return result;
 		if (target->state != TARGET_DEBUG_RUNNING)
 			break;
-		if (time(NULL) - start > riscv_get_command_timeout_sec()) {
+		if (timeval_ms() > then) {
 			LOG_ERROR("Timed out waiting for step to complete."
 					"Increase timeout with riscv set_command_timeout_sec");
 			return ERROR_FAIL;
@@ -2342,14 +2352,16 @@ static int access_memory(struct target *target, const struct riscv_mem_access_ar
 {
 	assert(riscv_mem_access_is_valid(args));
 	const bool is_write = riscv_mem_access_is_write(args);
+
+	if (args.mode != RISCV_MODE_M) {
+		LOG_TARGET_ERROR(target, "Memory %s: hardware address translation is not "
+				"supported for RISC-V Debug Spec v0.11 targets", is_write ? "write" : "read");
+		return ERROR_FAIL;
+	}
+
 	if (is_write)
 		return write_memory(target, args);
 	return read_memory(target, args);
-}
-
-static int arch_state(struct target *target)
-{
-	return ERROR_OK;
 }
 
 static COMMAND_HELPER(riscv011_print_info, struct target *target)
@@ -2374,12 +2386,12 @@ static COMMAND_HELPER(riscv011_print_info, struct target *target)
 
 static int wait_for_authbusy(struct target *target)
 {
-	time_t start = time(NULL);
+	int64_t then = timeval_ms() + 1000 * riscv_get_command_timeout_sec();
 	while (1) {
 		uint32_t dminfo = dbus_read(target, DMINFO);
 		if (!get_field(dminfo, DMINFO_AUTHBUSY))
 			break;
-		if (time(NULL) - start > riscv_get_command_timeout_sec()) {
+		if (timeval_ms() > then) {
 			LOG_ERROR("Timed out after %ds waiting for authbusy to go low (dminfo=0x%x). "
 					"Increase the timeout with riscv set_command_timeout_sec.",
 					riscv_get_command_timeout_sec(),
@@ -2472,6 +2484,4 @@ struct target_type riscv011_target = {
 
 	.assert_reset = assert_reset,
 	.deassert_reset = deassert_reset,
-
-	.arch_state = arch_state,
 };

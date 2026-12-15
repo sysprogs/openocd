@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
+
 #include <assert.h>
 #include <stdlib.h>
 #include <time.h>
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
 
 #include <helper/log.h>
 #include <helper/time_support.h>
@@ -27,6 +28,7 @@
 #include "debug_defines.h"
 #include <helper/bits.h>
 #include "field_helpers.h"
+#include "rtt/rtt.h"
 
 /*** JTAG registers. ***/
 
@@ -141,18 +143,24 @@ struct tdata1_cache {
 	struct list_head elem_tdata1;
 };
 
-bool riscv_virt2phys_mode_is_hw(const struct target *target)
+static bool riscv_virt2phys_mode_is_hw(const struct target *target)
 {
 	assert(target);
 	RISCV_INFO(r);
 	return r->virt2phys_mode == RISCV_VIRT2PHYS_MODE_HW;
 }
 
-bool riscv_virt2phys_mode_is_sw(const struct target *target)
+static bool riscv_virt2phys_mode_is_sw(const struct target *target)
 {
 	assert(target);
 	RISCV_INFO(r);
 	return r->virt2phys_mode == RISCV_VIRT2PHYS_MODE_SW;
+}
+
+static bool riscv_virt2phys_mode_is_off(const struct target *target)
+{
+	assert(target);
+	return riscv_info(target)->virt2phys_mode == RISCV_VIRT2PHYS_MODE_OFF;
 }
 
 const char *riscv_virt2phys_mode_to_str(enum riscv_virt2phys_mode mode)
@@ -477,7 +485,7 @@ static struct target_type *get_target_type(struct target *target)
 
 static struct riscv_private_config *alloc_default_riscv_private_config(void)
 {
-	struct riscv_private_config * const config = malloc(sizeof(*config));
+	struct riscv_private_config * const config = calloc(1, sizeof(*config));
 	if (!config) {
 		LOG_ERROR("Out of memory!");
 		return NULL;
@@ -485,6 +493,8 @@ static struct riscv_private_config *alloc_default_riscv_private_config(void)
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(config->dcsr_ebreak_fields); ++i)
 		config->dcsr_ebreak_fields[i] = true;
+
+	config->detect_misa = true;
 
 	return config;
 }
@@ -523,6 +533,12 @@ static struct jim_nvp nvp_ebreak_mode_opts[] = {
 	{ .name = "exception", .value = false },
 	{ .name = "halt", .value = true },
 	{ .name = NULL, .value = RISCV_EBREAK_MODE_INVALID }
+};
+
+static struct jim_nvp nvp_on_off_opts[] = {
+	{ .name = "off", .value = false },
+	{ .name = "on", .value = true },
+	{ .name = NULL, .value = -1 }
 };
 
 static int jim_configure_ebreak(struct riscv_private_config *config, struct jim_getopt_info *goi)
@@ -611,13 +627,43 @@ static int jim_report_ebreak_config(const struct riscv_private_config *config,
 	return JIM_OK;
 }
 
+static int riscv_jim_configure_group(struct jim_getopt_info *goi,
+		unsigned int *group)
+{
+	if (goi->is_configure) {
+		jim_wide group_num;
+		int e = jim_getopt_wide(goi, &group_num);
+		if (e != JIM_OK)
+			return e;
+		if (group_num < 0 || group_num > 31) {
+			Jim_SetResultString(goi->interp,
+				"Invalid group number (must be 0-31)!", -1);
+			return JIM_ERR;
+		}
+		*group = group_num;
+	} else {
+		Jim_SetResult(goi->interp, Jim_NewIntObj(goi->interp, *group));
+	}
+	return JIM_OK;
+}
+
 enum riscv_cfg_opts {
 	RISCV_CFG_EBREAK,
+	RISCV_CFG_CETRIG,
+	RISCV_CFG_DETECT_MISA,
+	RISCV_CFG_SBA_FLUSH_CACHE,
+	RISCV_CFG_HALT_GROUP,
+	RISCV_CFG_RESUME_GROUP,
 	RISCV_CFG_INVALID = -1
 };
 
 static struct jim_nvp nvp_config_opts[] = {
 	{ .name = "-ebreak", .value = RISCV_CFG_EBREAK },
+	{ .name = "-cetrig", .value = RISCV_CFG_CETRIG },
+	{ .name = "-detect-misa", .value = RISCV_CFG_DETECT_MISA },
+	{ .name = "-sba-flush-cache", .value = RISCV_CFG_SBA_FLUSH_CACHE },
+	{ .name = "-halt-group", .value = RISCV_CFG_HALT_GROUP },
+	{ .name = "-resume-group", .value = RISCV_CFG_RESUME_GROUP },
 	{ .name = NULL, .value = RISCV_CFG_INVALID }
 };
 
@@ -654,10 +700,57 @@ static int riscv_jim_configure(struct target *target,
 		return goi->is_configure
 			? jim_configure_ebreak(config, goi)
 			: jim_report_ebreak_config(config, goi->interp);
+	case RISCV_CFG_CETRIG:
+		if (goi->is_configure) {
+			struct jim_nvp *opt_nvp;
+			e = jim_getopt_nvp(goi, nvp_on_off_opts, &opt_nvp);
+			if (e != JIM_OK) {
+				jim_getopt_nvp_unknown(goi, nvp_on_off_opts, /*hadprefix*/ true);
+				return e;
+			}
+			config->dcsr_cetrig = opt_nvp->value;
+		} else {
+			Jim_SetResultString(goi->interp,
+				jim_nvp_value2name_simple(nvp_on_off_opts, config->dcsr_cetrig)->name, -1);
+		}
+		break;
+	case RISCV_CFG_DETECT_MISA:
+		if (goi->is_configure) {
+			struct jim_nvp *opt_nvp;
+			e = jim_getopt_nvp(goi, nvp_on_off_opts, &opt_nvp);
+			if (e != JIM_OK) {
+				jim_getopt_nvp_unknown(goi, nvp_on_off_opts, /*hadprefix*/ true);
+				return e;
+			}
+			config->detect_misa = opt_nvp->value;
+		} else {
+			Jim_SetResultString(goi->interp,
+				jim_nvp_value2name_simple(nvp_on_off_opts, config->detect_misa)->name, -1);
+		}
+		break;
+	case RISCV_CFG_SBA_FLUSH_CACHE:
+		if (goi->is_configure) {
+			struct jim_nvp *opt_nvp;
+			e = jim_getopt_nvp(goi, nvp_on_off_opts, &opt_nvp);
+			if (e != JIM_OK) {
+				jim_getopt_nvp_unknown(goi, nvp_on_off_opts, /*hadprefix*/ true);
+				return e;
+			}
+			config->sba_flush_cache = opt_nvp->value;
+		} else {
+			Jim_SetResultString(goi->interp,
+				jim_nvp_value2name_simple(nvp_on_off_opts, config->sba_flush_cache)->name, -1);
+		}
+		break;
+	case RISCV_CFG_HALT_GROUP:
+		return riscv_jim_configure_group(goi, &config->halt_group);
+	case RISCV_CFG_RESUME_GROUP:
+		LOG_TARGET_WARNING(target, "resume group may lead to unexpected behavior, please use with caution");
+		return riscv_jim_configure_group(goi, &config->resume_group);
 	default:
 		assert(false && "'jim_getopt_nvp' should have returned an error.");
 	}
-	return JIM_ERR;
+	return JIM_OK;
 }
 
 static int riscv_init_target(struct command_context *cmd_ctx,
@@ -840,6 +933,7 @@ static unsigned int count_trailing_ones(riscv_reg_t reg)
 
 static int set_trigger(struct target *target, unsigned int idx, riscv_reg_t tdata1, riscv_reg_t tdata2)
 {
+	int ret;
 	RISCV_INFO(r);
 	assert(r->reserved_triggers);
 	assert(idx < r->trigger_count);
@@ -851,40 +945,93 @@ static int set_trigger(struct target *target, unsigned int idx, riscv_reg_t tdat
 
 	riscv_reg_t tdata1_rb, tdata2_rb;
 	// Select which trigger to use
-	if (riscv_reg_set(target, GDB_REGNO_TSELECT, idx) != ERROR_OK)
-		return ERROR_FAIL;
+	ret = riscv_reg_set(target, GDB_REGNO_TSELECT, idx);
+	if (ret != ERROR_OK)
+		return ret;
 
 	// Disable the trigger by writing 0 to it
-	if (riscv_reg_set(target, GDB_REGNO_TDATA1, 0) != ERROR_OK)
-		return ERROR_FAIL;
+	ret = riscv_reg_set(target, GDB_REGNO_TDATA1, 0);
+	if (ret != ERROR_OK)
+		return ret;
 
 	// Set trigger data for tdata2 (and tdata3 if it was supported)
-	if (riscv_reg_set(target, GDB_REGNO_TDATA2, tdata2) != ERROR_OK)
-		return ERROR_FAIL;
+	ret = riscv_reg_set(target, GDB_REGNO_TDATA2, tdata2);
+	if (ret != ERROR_OK)
+		return ret;
 
 	// Set trigger data for tdata1
-	if (riscv_reg_set(target, GDB_REGNO_TDATA1, tdata1) != ERROR_OK)
-		return ERROR_FAIL;
+	ret = riscv_reg_set(target, GDB_REGNO_TDATA1, tdata1);
+	if (ret != ERROR_OK)
+		return ret;
 
 	// Read back tdata1, tdata2, (tdata3), and check if the configuration is supported
-	if (riscv_reg_get(target, &tdata1_rb, GDB_REGNO_TDATA1) != ERROR_OK)
-		return ERROR_FAIL;
-	if (riscv_reg_get(target, &tdata2_rb, GDB_REGNO_TDATA2) != ERROR_OK)
-		return ERROR_FAIL;
+	ret = riscv_reg_get(target, &tdata1_rb, GDB_REGNO_TDATA1);
+	if (ret != ERROR_OK)
+		return ret;
+	ret = riscv_reg_get(target, &tdata2_rb, GDB_REGNO_TDATA2);
+	if (ret != ERROR_OK)
+		return ret;
 
-	const uint32_t type = get_field(tdata1, CSR_TDATA1_TYPE(riscv_xlen(target)));
-	const bool is_mcontrol = type == CSR_TDATA1_TYPE_MCONTROL;
 
-	/* Determine if tdata1 supports what we need.
-	 * For mcontrol triggers, we don't care about
-	 * the value in the read-only "maskmax" field.
+	/* TODO: tdata1_ignore_mask should be a target config parameter with a value
+	 * for each trigger type. For now, if the execution mode is disabled, include
+	 * the corresponding bit into tdata1_ignore_mask.
 	 */
-	const riscv_reg_t tdata1_ignore_mask = is_mcontrol ? CSR_MCONTROL_MASKMAX(riscv_xlen(target)) : 0;
+	riscv_reg_t tdata1_ignore_mask = 0;
+	bool misa_s, misa_u, misa_h;
+	ret = riscv_extension_enabled(target, 'S', &misa_s);
+	if (ret != ERROR_OK)
+		return ret;
+	ret = riscv_extension_enabled(target, 'U', &misa_u);
+	if (ret != ERROR_OK)
+		return ret;
+	ret = riscv_extension_enabled(target, 'H', &misa_h);
+	if (ret != ERROR_OK)
+		return ret;
+
+	uint32_t type = get_field(tdata1, CSR_TDATA1_TYPE(riscv_xlen(target)));
+	switch (type) {
+	case CSR_TDATA1_TYPE_MCONTROL:
+		/* For mcontrol triggers, we don't care about
+		 * the value in the read-only "maskmax" field.
+		 */
+		tdata1_ignore_mask |= CSR_MCONTROL_MASKMAX(riscv_xlen(target));
+		tdata1_ignore_mask |= !misa_s ? CSR_MCONTROL_S : 0;
+		tdata1_ignore_mask |= !misa_u ? CSR_MCONTROL_U : 0;
+		break;
+	case CSR_TDATA1_TYPE_MCONTROL6:
+		tdata1_ignore_mask |= !misa_s ? CSR_MCONTROL6_S : 0;
+		tdata1_ignore_mask |= !misa_u ? CSR_MCONTROL6_U : 0;
+		tdata1_ignore_mask |= !(misa_h && misa_s) ? CSR_MCONTROL6_VS : 0;
+		tdata1_ignore_mask |= !(misa_h && misa_u) ? CSR_MCONTROL6_VU : 0;
+		break;
+	case CSR_TDATA1_TYPE_ICOUNT:
+		tdata1_ignore_mask |= !misa_s ? CSR_ICOUNT_S : 0;
+		tdata1_ignore_mask |= !misa_u ? CSR_ICOUNT_U : 0;
+		tdata1_ignore_mask |= !(misa_h && misa_s) ? CSR_ICOUNT_VS : 0;
+		tdata1_ignore_mask |= !(misa_h && misa_u) ? CSR_ICOUNT_VU : 0;
+		break;
+	case CSR_TDATA1_TYPE_ITRIGGER:
+		tdata1_ignore_mask |= !misa_s ? CSR_ITRIGGER_S : 0;
+		tdata1_ignore_mask |= !misa_u ? CSR_ITRIGGER_U : 0;
+		tdata1_ignore_mask |= !(misa_h && misa_s) ? CSR_ITRIGGER_VS : 0;
+		tdata1_ignore_mask |= !(misa_h && misa_u) ? CSR_ITRIGGER_VU : 0;
+		break;
+	case CSR_TDATA1_TYPE_ETRIGGER:
+		tdata1_ignore_mask |= !misa_s ? CSR_ETRIGGER_S : 0;
+		tdata1_ignore_mask |= !misa_u ? CSR_ETRIGGER_U : 0;
+		tdata1_ignore_mask |= !(misa_h && misa_s) ? CSR_ETRIGGER_VS : 0;
+		tdata1_ignore_mask |= !(misa_h && misa_u) ? CSR_ETRIGGER_VU : 0;
+		break;
+	}
+
+	/* Determine if tdata1 supports what we need. */
 	const bool tdata1_config_denied = (tdata1 & ~tdata1_ignore_mask) != (tdata1_rb & ~tdata1_ignore_mask);
 
 	/* Determine if tdata1.maxmask is sufficient
 	 * (only relevant for mcontrol triggers and NAPOT match type)
 	 */
+	const bool is_mcontrol = type == CSR_TDATA1_TYPE_MCONTROL;
 	bool unsupported_napot_range = false;
 	riscv_reg_t maskmax_value = 0;
 	if (!tdata1_config_denied) {
@@ -916,8 +1063,9 @@ static int set_trigger(struct target *target, unsigned int idx, riscv_reg_t tdat
 				"The requested NAPOT match range (tdata2=0x%" PRIx64 ") exceeds maskmax_value=0x%" PRIx64,
 				tdata2, maskmax_value);
 
-		if (riscv_reg_set(target, GDB_REGNO_TDATA1, 0) != ERROR_OK)
-			return ERROR_FAIL;
+		ret = riscv_reg_set(target, GDB_REGNO_TDATA1, 0);
+		if (ret != ERROR_OK)
+			return ret;
 		return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
 	}
 
@@ -2564,14 +2712,29 @@ derive_debug_reason_without_hitbit(const struct target *target, riscv_reg_t dpc)
 /**
  * Set OpenOCD's generic debug reason from the RISC-V halt reason.
  */
-static int set_debug_reason(struct target *target, enum riscv_halt_reason halt_reason)
+static int set_debug_reason(struct target *target,
+		enum riscv_halt_reason halt_reason,
+		enum semihosting_result *semihosting_res)
 {
 	RISCV_INFO(r);
+	int retval = ERROR_OK;
 	r->trigger_hit = -1;
 	r->need_single_step = false;
+	riscv_reg_t dpc;
 	switch (halt_reason) {
 	case RISCV_HALT_EBREAK:
 		target->debug_reason = DBG_REASON_BREAKPOINT;
+		if (riscv_reg_get(target, &dpc, GDB_REGNO_DPC) != ERROR_OK)
+			return ERROR_FAIL;
+
+		struct breakpoint *breakpoint = breakpoint_find(target, dpc);
+		if (!breakpoint || breakpoint->type != BKPT_SOFT) {
+			*semihosting_res = riscv_semihosting(target, &retval);
+			if (*semihosting_res == SEMIHOSTING_NONE)
+				// TODO: Investigate whether a more appropriate DBG_REASON exists for ebreak.
+				LOG_TARGET_DEBUG(target, "Halted due to an ebreak instruction, "
+					"but the debug reason is not a breakpoint");
+		}
 		break;
 	case RISCV_HALT_TRIGGER:
 		target->debug_reason = DBG_REASON_UNDEFINED;
@@ -2610,7 +2773,6 @@ static int set_debug_reason(struct target *target, enum riscv_halt_reason halt_r
 		} else {
 			LOG_TARGET_DEBUG(target,
 				"No trigger hit found, deriving debug reason without it.");
-			riscv_reg_t dpc;
 			if (riscv_reg_get(target, &dpc, GDB_REGNO_DPC) != ERROR_OK)
 				return ERROR_FAIL;
 			/* Here we don't have the hit bit set (likely, HW does not support it).
@@ -2630,6 +2792,9 @@ static int set_debug_reason(struct target *target, enum riscv_halt_reason halt_r
 	case RISCV_HALT_SINGLESTEP:
 		target->debug_reason = DBG_REASON_SINGLESTEP;
 		break;
+	case RISCV_HALT_CRITICAL_ERROR:
+		target->debug_reason = DBG_REASON_EXC_CATCH;
+		break;
 	case RISCV_HALT_UNKNOWN:
 		target->debug_reason = DBG_REASON_UNDEFINED;
 		break;
@@ -2638,7 +2803,7 @@ static int set_debug_reason(struct target *target, enum riscv_halt_reason halt_r
 	}
 	LOG_TARGET_DEBUG(target, "debug_reason=%d", target->debug_reason);
 
-	return ERROR_OK;
+	return retval;
 }
 
 static int halt_prep(struct target *target)
@@ -2660,47 +2825,17 @@ static int halt_prep(struct target *target)
 	return ERROR_OK;
 }
 
-static int riscv_halt_go_all_harts(struct target *target)
-{
-	RISCV_INFO(r);
-
-	enum riscv_hart_state state;
-	if (riscv_get_hart_state(target, &state) != ERROR_OK)
-		return ERROR_FAIL;
-	if (state == RISCV_STATE_HALTED) {
-		LOG_TARGET_DEBUG(target, "Hart is already halted.");
-		if (target->state != TARGET_HALTED) {
-			target->state = TARGET_HALTED;
-			enum riscv_halt_reason halt_reason = riscv_halt_reason(target);
-			if (set_debug_reason(target, halt_reason) != ERROR_OK)
-				return ERROR_FAIL;
-		}
-	} else {
-		// Safety check:
-		if (riscv_reg_cache_any_dirty(target, LOG_LVL_ERROR))
-			LOG_TARGET_INFO(target, "BUG: Registers should not be dirty while "
-					"the target is not halted!");
-
-		riscv_reg_cache_invalidate_all(target);
-
-		if (r->halt_go(target) != ERROR_OK)
-			return ERROR_FAIL;
-	}
-
-	return ERROR_OK;
-}
-
 static int halt_go(struct target *target)
 {
-	RISCV_INFO(r);
-	int result;
-	if (!r->get_hart_state) {
+	struct riscv_info *r = riscv_info(target);
+	int result  = ERROR_OK;
+	if (!r->halt_go) {
 		struct target_type *tt = get_target_type(target);
 		if (!tt)
 			return ERROR_FAIL;
 		result = tt->halt(target);
 	} else {
-		result = riscv_halt_go_all_harts(target);
+		result = r->halt_go(target);
 	}
 	if (target->debug_reason == DBG_REASON_NOTHALTED)
 		target->debug_reason = DBG_REASON_DBGRQ;
@@ -2753,8 +2888,10 @@ int riscv_halt(struct target *target)
 	} else {
 		if (halt_prep(target) != ERROR_OK)
 			result = ERROR_FAIL;
-		if (halt_go(target) != ERROR_OK)
-			result = ERROR_FAIL;
+		if (r->prepped) {
+			if (halt_go(target) != ERROR_OK)
+				result = ERROR_FAIL;
+		}
 		if (halt_finish(target) != ERROR_OK)
 			return ERROR_FAIL;
 	}
@@ -2995,59 +3132,115 @@ static int riscv_target_resume(struct target *target, bool current,
 			debug_execution, false);
 }
 
-static int riscv_effective_privilege_mode(struct target *target, int *v_mode, int *effective_mode)
+static const char *riscv_priv_mode_to_str(enum riscv_priv_mode mode)
 {
+	switch (mode) {
+	case RISCV_MODE_M:
+		return "M";
+	case RISCV_MODE_S:
+		return "S";
+	case RISCV_MODE_U:
+		return "U";
+	case RISCV_MODE_VS:
+		return "VS";
+	case RISCV_MODE_VU:
+		return "VU";
+	case N_RISCV_MODE:
+		break;
+	}
+	assert(false && "Unknown privilege mode");
+	return "?";
+}
+
+static bool riscv_priv_mode_is_guest(enum riscv_priv_mode mode)
+{
+	return mode == RISCV_MODE_VS || mode == RISCV_MODE_VU;
+}
+
+static int riscv_effective_privilege_mode(struct target *target, enum riscv_priv_mode *mode)
+{
+	assert(target);
+	assert(mode);
+
 	riscv_reg_t priv;
 	if (riscv_reg_get(target, &priv, GDB_REGNO_PRIV) != ERROR_OK) {
 		LOG_TARGET_ERROR(target, "Failed to read priv register.");
 		return ERROR_FAIL;
 	}
-	*v_mode = get_field(priv, VIRT_PRIV_V);
 
-	riscv_reg_t mstatus;
-	if (riscv_reg_get(target, &mstatus, GDB_REGNO_MSTATUS) != ERROR_OK) {
+	unsigned int dcsr_prv = get_field(priv, VIRT_PRIV_PRV);
+	bool halted_in_m = dcsr_prv == PRV_M;
+
+	/* MPRV only applies in Machine mode, so below it mstatus says nothing
+	 * about the mode an access runs in. */
+	riscv_reg_t mstatus = 0;
+	if (halted_in_m
+			&& riscv_reg_get(target, &mstatus, GDB_REGNO_MSTATUS) != ERROR_OK) {
 		LOG_TARGET_ERROR(target, "Failed to read mstatus register.");
 		return ERROR_FAIL;
 	}
 
-	if (get_field(mstatus, MSTATUS_MPRV))
-		*effective_mode = get_field(mstatus, MSTATUS_MPP);
-	else
-		*effective_mode = get_field(priv, VIRT_PRIV_PRV);
+	bool mprv = halted_in_m && get_field(mstatus, MSTATUS_MPRV);
+	unsigned int prv = mprv ? get_field(mstatus, MSTATUS_MPP) : dcsr_prv;
 
-	LOG_TARGET_DEBUG(target, "Effective mode=%d; v=%d", *effective_mode, *v_mode);
-
-	return ERROR_OK;
-}
-
-static int riscv_mmu(struct target *target, bool *enabled)
-{
-	*enabled = false;
-
-	if (!riscv_virt2phys_mode_is_sw(target))
+	/* MPV is ignored where MPP names Machine mode, so v is not read there. */
+	if (prv == PRV_M) {
+		*mode = RISCV_MODE_M;
+		LOG_TARGET_DEBUG(target, "Effective privilege mode: %s", riscv_priv_mode_to_str(*mode));
 		return ERROR_OK;
+	}
 
-	/* Don't use MMU in explicit or effective M (machine) mode */
-	riscv_reg_t priv;
-	if (riscv_reg_get(target, &priv, GDB_REGNO_PRIV) != ERROR_OK) {
-		LOG_TARGET_ERROR(target, "Failed to read priv register.");
+	bool v = false;
+	if (!mprv) {
+		v = get_field(priv, VIRT_PRIV_V);
+	} else if (!riscv_supports_extension(target, 'H')) {
+		v = false;
+	} else if (riscv_xlen(target) != 32) {
+		v = get_field(mstatus, MSTATUS_MPV);
+	} else {
+		riscv_reg_t mstatush;
+		if (riscv_reg_get(target, &mstatush, GDB_REGNO_MSTATUSH) != ERROR_OK) {
+			LOG_TARGET_ERROR(target, "Failed to read mstatush register");
+			return ERROR_FAIL;
+		}
+		v = get_field(mstatush, MSTATUSH_MPV);
+	}
+
+	if (prv == PRV_S) {
+		*mode = v ? RISCV_MODE_VS : RISCV_MODE_S;
+	} else if (prv == PRV_U) {
+		*mode = v ? RISCV_MODE_VU : RISCV_MODE_U;
+	} else {
+		LOG_TARGET_ERROR(target, "Hart reports a reserved privilege mode %u in %s, "
+				"which is a hardware bug", prv, mprv ? "mstatus.MPP" : "dcsr.prv");
 		return ERROR_FAIL;
 	}
 
-	int effective_mode;
-	int v_mode;
-	if (riscv_effective_privilege_mode(target, &v_mode, &effective_mode) != ERROR_OK)
-		return ERROR_FAIL;
+	LOG_TARGET_DEBUG(target, "Effective privilege mode: %s", riscv_priv_mode_to_str(*mode));
+	return ERROR_OK;
+}
+
+static int riscv_mmu_impl(struct target *target,
+		enum riscv_priv_mode mode, bool *enabled)
+{
+	assert(target);
+	assert(enabled);
+
+	*enabled = false;
+
+	if (mode == RISCV_MODE_M) {
+		LOG_TARGET_DEBUG(target, "SATP/MMU ignored in Machine mode");
+		return ERROR_OK;
+	}
 
 	unsigned int xlen = riscv_xlen(target);
 
-	if (v_mode) {
+	if (riscv_priv_mode_is_guest(mode)) {
 		/* In VU or VS mode, MMU is considered enabled when
 		 * either hgatp or vsatp mode is not OFF */
 		riscv_reg_t vsatp;
 		if (riscv_reg_get(target, &vsatp, GDB_REGNO_VSATP) != ERROR_OK) {
-			LOG_TARGET_ERROR(target, "Failed to read vsatp register; priv=0x%" PRIx64,
-					priv);
+			LOG_TARGET_ERROR(target, "Failed to read vsatp register");
 			return ERROR_FAIL;
 		}
 		/* vsatp is identical to satp, so we can use the satp macros. */
@@ -3059,8 +3252,7 @@ static int riscv_mmu(struct target *target, bool *enabled)
 
 		riscv_reg_t hgatp;
 		if (riscv_reg_get(target, &hgatp, GDB_REGNO_HGATP) != ERROR_OK) {
-			LOG_TARGET_ERROR(target, "Failed to read hgatp register; priv=0x%" PRIx64,
-					priv);
+			LOG_TARGET_ERROR(target, "Failed to read hgatp register");
 			return ERROR_FAIL;
 		}
 		if (get_field(hgatp, RISCV_HGATP_MODE(xlen)) != HGATP_MODE_OFF) {
@@ -3070,12 +3262,6 @@ static int riscv_mmu(struct target *target, bool *enabled)
 			LOG_TARGET_DEBUG(target, "No V-mode address translation enabled.");
 		}
 
-		return ERROR_OK;
-	}
-
-	/* Don't use MMU in explicit or effective M (machine) mode */
-	if (effective_mode == PRV_M) {
-		LOG_TARGET_DEBUG(target, "SATP/MMU ignored in Machine mode.");
 		return ERROR_OK;
 	}
 
@@ -3094,6 +3280,23 @@ static int riscv_mmu(struct target *target, bool *enabled)
 	}
 
 	return ERROR_OK;
+}
+
+static int riscv_mmu(struct target *target, bool *enabled)
+{
+	assert(target);
+	assert(enabled);
+
+	*enabled = false;
+
+	if (!riscv_virt2phys_mode_is_sw(target))
+		return ERROR_OK;
+
+	enum riscv_priv_mode mode = RISCV_MODE_M;
+	if (riscv_effective_privilege_mode(target, &mode) != ERROR_OK)
+		return ERROR_FAIL;
+
+	return riscv_mmu_impl(target, mode, enabled);
 }
 
 /* Translate address from virtual to physical, using info and ppn.
@@ -3139,6 +3342,7 @@ static int riscv_address_translate(struct target *target,
 		assert(info->pte_shift <= 3);
 		const struct riscv_mem_access_args args = {
 			.address = pte_address,
+			.mode = RISCV_MODE_M,
 			.read_buffer = buffer,
 			.size = 4,
 			.increment = 4,
@@ -3306,8 +3510,20 @@ static int riscv_virt2phys_v(struct target *target, target_addr_t virtual, targe
 
 static int riscv_virt2phys(struct target *target, target_addr_t virtual, target_addr_t *physical)
 {
-	bool enabled;
-	if (riscv_mmu(target, &enabled) != ERROR_OK)
+	/* TODO: translate the address in the other modes as well. */
+	if (!riscv_virt2phys_mode_is_sw(target)) {
+		*physical = virtual;
+		LOG_TARGET_DEBUG(target, "Address translation is off. 0x%" TARGET_PRIxADDR
+				" -> 0x%" TARGET_PRIxADDR, virtual, *physical);
+		return ERROR_OK;
+	}
+
+	enum riscv_priv_mode mode = RISCV_MODE_M;
+	if (riscv_effective_privilege_mode(target, &mode) != ERROR_OK)
+		return ERROR_FAIL;
+
+	bool enabled = false;
+	if (riscv_mmu_impl(target, mode, &enabled) != ERROR_OK)
 		return ERROR_FAIL;
 	if (!enabled) {
 		*physical = virtual;
@@ -3315,13 +3531,7 @@ static int riscv_virt2phys(struct target *target, target_addr_t virtual, target_
 		return ERROR_OK;
 	}
 
-	riscv_reg_t priv;
-	if (riscv_reg_get(target, &priv, GDB_REGNO_PRIV) != ERROR_OK) {
-		LOG_TARGET_ERROR(target, "Failed to read priv register.");
-		return ERROR_FAIL;
-	}
-
-	if (priv & VIRT_PRIV_V)
+	if (riscv_priv_mode_is_guest(mode))
 		return riscv_virt2phys_v(target, virtual, physical);
 
 	riscv_reg_t satp_value;
@@ -3382,6 +3592,7 @@ static int riscv_read_phys_memory(struct target *target, target_addr_t phys_addr
 {
 	const struct riscv_mem_access_args args = {
 		.address = phys_address,
+		.mode = RISCV_MODE_M,
 		.read_buffer = buffer,
 		.size = size,
 		.count = count,
@@ -3396,6 +3607,7 @@ static int riscv_write_phys_memory(struct target *target, target_addr_t phys_add
 {
 	const struct riscv_mem_access_args args = {
 		.address = phys_address,
+		.mode = RISCV_MODE_M,
 		.write_buffer = buffer,
 		.size = size,
 		.count = count,
@@ -3406,7 +3618,7 @@ static int riscv_write_phys_memory(struct target *target, target_addr_t phys_add
 	return r->access_memory(target, args);
 }
 
-static int riscv_rw_memory(struct target *target, const struct riscv_mem_access_args args)
+static int riscv_rw_memory(struct target *target, struct riscv_mem_access_args args)
 {
 	assert(riscv_mem_access_is_valid(args));
 
@@ -3417,12 +3629,34 @@ static int riscv_rw_memory(struct target *target, const struct riscv_mem_access_
 		return ERROR_OK;
 	}
 
-	bool mmu_enabled;
-	int result = riscv_mmu(target, &mmu_enabled);
+	struct riscv_info *r = riscv_info(target);
+
+	args.mode = RISCV_MODE_M;
+
+	if (riscv_virt2phys_mode_is_off(target))
+		return r->access_memory(target, args);
+
+	enum riscv_priv_mode mode = RISCV_MODE_M;
+	if (riscv_effective_privilege_mode(target, &mode) != ERROR_OK)
+		return ERROR_FAIL;
+
+	if (riscv_virt2phys_mode_is_hw(target)) {
+		if (riscv_priv_mode_is_guest(mode)) {
+			LOG_TARGET_ERROR(target, "Cannot translate a guest access in "
+					"hardware: OpenOCD does not set mstatus.MPV yet. "
+					"Use 'riscv virt2phys_mode sw'.");
+			return ERROR_FAIL;
+		}
+
+		args.mode = mode;
+		return r->access_memory(target, args);
+	}
+
+	bool mmu_enabled = false;
+	int result = riscv_mmu_impl(target, mode, &mmu_enabled);
 	if (result != ERROR_OK)
 		return result;
 
-	RISCV_INFO(r);
 	if (!mmu_enabled)
 		return r->access_memory(target, args);
 
@@ -3573,20 +3807,21 @@ static int riscv_arch_state(struct target *target)
 			target_name(target),
 			debug_reason_name(target),
 			semihosting_active ? " Semihosting is active." : "");
-	struct target_type *tt = get_target_type(target);
-	if (!tt)
-		return ERROR_FAIL;
-	assert(tt->arch_state);
-	return tt->arch_state(target);
+	return ERROR_OK;
 }
 
 /* Algorithm must end with a software breakpoint instruction. */
-static int riscv_run_algorithm(struct target *target, int num_mem_params,
+static int riscv_start_algorithm(struct target *target, int num_mem_params,
 		struct mem_param *mem_params, int num_reg_params,
 		struct reg_param *reg_params, target_addr_t entry_point,
-		target_addr_t exit_point, unsigned int timeout_ms, void *arch_info)
+		target_addr_t exit_point, void *arch_info)
 {
-	RISCV_INFO(info);
+	struct riscv_algorithm *algorithm_info = arch_info;
+	int retval;
+	if (!algorithm_info || algorithm_info->common_magic != RISCV_COMMON_MAGIC) {
+		LOG_TARGET_ERROR(target, "current target isn't a RISC-V target");
+		return ERROR_TARGET_INVALID;
+	}
 
 	if (target->state != TARGET_HALTED) {
 		LOG_TARGET_ERROR(target, "not halted (run target algo)");
@@ -3597,7 +3832,7 @@ static int riscv_run_algorithm(struct target *target, int num_mem_params,
 	for (int i = 0; i < num_mem_params; i++) {
 		if (mem_params[i].direction == PARAM_OUT ||
 				mem_params[i].direction == PARAM_IN_OUT) {
-			int retval = target_write_buffer(target, mem_params[i].address, mem_params[i].size, mem_params[i].value);
+			retval = target_write_buffer(target, mem_params[i].address, mem_params[i].size, mem_params[i].value);
 			if (retval != ERROR_OK) {
 				LOG_TARGET_ERROR(target, "Couldn't write input mem param into the memory, addr=0x%" TARGET_PRIxADDR
 					" size=0x%" PRIx32, mem_params[i].address, mem_params[i].size);
@@ -3608,14 +3843,30 @@ static int riscv_run_algorithm(struct target *target, int num_mem_params,
 
 	/* Save registers */
 	struct reg *reg_pc = register_get_by_name(target->reg_cache, "pc", true);
-	if (!reg_pc || reg_pc->type->get(reg_pc) != ERROR_OK)
+	if (!reg_pc) {
+		LOG_TARGET_ERROR(target, "Couldn't find register named 'pc'");
 		return ERROR_FAIL;
-	uint64_t saved_pc = buf_get_u64(reg_pc->value, 0, reg_pc->size);
-	LOG_TARGET_DEBUG(target, "saved_pc=0x%" PRIx64, saved_pc);
+	}
+	retval = reg_pc->type->get(reg_pc);
+	if (retval != ERROR_OK)
+		return retval;
+	algorithm_info->saved_pc = buf_get_u64(reg_pc->value, 0, reg_pc->size);
+	LOG_TARGET_DEBUG(target, "saved_pc=0x%" PRIx64, algorithm_info->saved_pc);
 
-	uint64_t saved_regs[32];
+	for (enum gdb_regno regno = GDB_REGNO_ZERO + 1; regno <= GDB_REGNO_XPR31; ++regno) {
+		struct reg *r = &target->reg_cache->reg_list[regno];
+		if (!r->exist)
+			continue;
+		retval = r->type->get(r);
+		if (retval != ERROR_OK)
+			return retval;
+		riscv_reg_t reg_value = buf_get_u64(r->value, 0, r->size);
+		LOG_TARGET_DEBUG(target, "saved %s = 0x%" PRIx64, r->name, reg_value);
+		algorithm_info->saved_gpr[regno - 1] = reg_value;
+	}
+
+	/* Set the register parameters */
 	for (int i = 0; i < num_reg_params; i++) {
-		LOG_TARGET_DEBUG(target, "save %s", reg_params[i].reg_name);
 		struct reg *r = register_get_by_name(target->reg_cache, reg_params[i].reg_name, false);
 		if (!r) {
 			LOG_TARGET_ERROR(target, "Couldn't find register named '%s'", reg_params[i].reg_name);
@@ -3628,34 +3879,47 @@ static int riscv_run_algorithm(struct target *target, int num_mem_params,
 			return ERROR_FAIL;
 		}
 
-		if (r->number > GDB_REGNO_XPR31) {
+		if (r->number == GDB_REGNO_ZERO || r->number > GDB_REGNO_XPR31) {
 			LOG_TARGET_ERROR(target, "Only GPRs can be use as argument registers.");
 			return ERROR_FAIL;
 		}
 
-		if (r->type->get(r) != ERROR_OK)
-			return ERROR_FAIL;
-		saved_regs[r->number] = buf_get_u64(r->value, 0, r->size);
-
 		if (reg_params[i].direction == PARAM_OUT || reg_params[i].direction == PARAM_IN_OUT) {
-			if (r->type->set(r, reg_params[i].value) != ERROR_OK)
-				return ERROR_FAIL;
+			LOG_TARGET_DEBUG(target, "set %s = 0x%" PRIx64, reg_params[i].reg_name,
+					buf_get_u64(reg_params[i].value, 0, reg_params[i].size));
+			retval = r->type->set(r, reg_params[i].value);
+			if (retval != ERROR_OK)
+				return retval;
 		}
 	}
 
 	/* Disable Interrupts before attempting to run the algorithm. */
-	riscv_reg_t current_mstatus;
-	if (riscv_interrupts_disable(target, &current_mstatus) != ERROR_OK)
-		return ERROR_FAIL;
+	retval = riscv_interrupts_disable(target, &algorithm_info->saved_mstatus);
+	if (retval != ERROR_OK)
+		return retval;
 
 	/* Run algorithm */
 	LOG_TARGET_DEBUG(target, "resume at 0x%" TARGET_PRIxADDR, entry_point);
-	if (riscv_resume(target, false, entry_point, false, true, true) != ERROR_OK)
-		return ERROR_FAIL;
+	return riscv_resume(target, false, entry_point, false, true, true);
+}
+
+static int riscv_wait_algorithm(struct target *target,
+		int num_mem_params, struct mem_param *mem_params,
+		int num_reg_params, struct reg_param *reg_params,
+		target_addr_t exit_point, unsigned int timeout_ms,
+		void *arch_info)
+{
+	RISCV_INFO(info);
+	int retval;
+	struct riscv_algorithm *algorithm_info = arch_info;
+	if (!algorithm_info || algorithm_info->common_magic != RISCV_COMMON_MAGIC) {
+		LOG_TARGET_ERROR(target, "current target isn't a RISC-V target");
+		return ERROR_TARGET_INVALID;
+	}
 
 	int64_t start = timeval_ms();
 	while (target->state != TARGET_HALTED) {
-		LOG_TARGET_DEBUG(target, "poll()");
+		LOG_TARGET_DEBUG_IO(target, "poll()");
 		int64_t now = timeval_ms();
 		if (now - start > timeout_ms) {
 			LOG_TARGET_ERROR(target, "Algorithm timed out after %" PRId64 " ms.", now - start);
@@ -3684,50 +3948,65 @@ static int riscv_run_algorithm(struct target *target, int num_mem_params,
 			return ERROR_TARGET_TIMEOUT;
 		}
 
-		int result = old_or_new_riscv_poll(target);
-		if (result != ERROR_OK)
-			return result;
+		retval = old_or_new_riscv_poll(target);
+		if (retval != ERROR_OK)
+			return retval;
 	}
 
-	/* TODO: The current hart id might have been changed in poll(). */
-	/* if (riscv_select_current_hart(target) != ERROR_OK)
-		return ERROR_FAIL; */
-
-	if (reg_pc->type->get(reg_pc) != ERROR_OK)
+	struct reg *reg_pc = register_get_by_name(target->reg_cache, "pc", true);
+	if (!reg_pc) {
+		LOG_TARGET_ERROR(target, "Couldn't find register named 'pc'");
 		return ERROR_FAIL;
+	}
+	retval = reg_pc->type->get(reg_pc);
+	if (retval != ERROR_OK)
+		return retval;
 	uint64_t final_pc = buf_get_u64(reg_pc->value, 0, reg_pc->size);
 	if (exit_point && final_pc != exit_point) {
 		LOG_TARGET_ERROR(target, "PC ended up at 0x%" PRIx64 " instead of 0x%"
 				TARGET_PRIxADDR, final_pc, exit_point);
-		return ERROR_FAIL;
+		return ERROR_TARGET_ALGO_EXIT;
 	}
 
 	/* Restore Interrupts */
-	if (riscv_interrupts_restore(target, current_mstatus) != ERROR_OK)
-		return ERROR_FAIL;
+	retval = riscv_interrupts_restore(target, algorithm_info->saved_mstatus);
+	if (retval != ERROR_OK)
+		return retval;
+
+	/* Collect the results */
+	for (int i = 0; i < num_reg_params; i++) {
+		if (reg_params[i].direction != PARAM_IN &&
+				reg_params[i].direction != PARAM_IN_OUT)
+			continue;
+		struct reg *r = register_get_by_name(target->reg_cache, reg_params[i].reg_name, false);
+		if (!r) {
+			LOG_TARGET_ERROR(target, "Couldn't find register named '%s'", reg_params[i].reg_name);
+			return ERROR_FAIL;
+		}
+		retval = r->type->get(r);
+		if (retval != ERROR_OK) {
+			LOG_TARGET_ERROR(target, "get(%s) failed", r->name);
+			return retval;
+		}
+		buf_cpy(r->value, reg_params[i].value, reg_params[i].size);
+	}
 
 	/* Restore registers */
 	uint8_t buf[8] = { 0 };
-	buf_set_u64(buf, 0, info->xlen, saved_pc);
-	if (reg_pc->type->set(reg_pc, buf) != ERROR_OK)
-		return ERROR_FAIL;
+	buf_set_u64(buf, 0, info->xlen, algorithm_info->saved_pc);
+	retval = reg_pc->type->set(reg_pc, buf);
+	if (retval != ERROR_OK)
+		return retval;
 
-	for (int i = 0; i < num_reg_params; i++) {
-		if (reg_params[i].direction == PARAM_IN ||
-				reg_params[i].direction == PARAM_IN_OUT) {
-			struct reg *r = register_get_by_name(target->reg_cache, reg_params[i].reg_name, false);
-			if (r->type->get(r) != ERROR_OK) {
-				LOG_TARGET_ERROR(target, "get(%s) failed", r->name);
-				return ERROR_FAIL;
-			}
-			buf_cpy(r->value, reg_params[i].value, reg_params[i].size);
-		}
-		LOG_TARGET_DEBUG(target, "restore %s", reg_params[i].reg_name);
-		struct reg *r = register_get_by_name(target->reg_cache, reg_params[i].reg_name, false);
-		buf_set_u64(buf, 0, info->xlen, saved_regs[r->number]);
-		if (r->type->set(r, buf) != ERROR_OK) {
+	for (enum gdb_regno regno = GDB_REGNO_ZERO + 1; regno <= GDB_REGNO_XPR31; ++regno) {
+		struct reg *r = &target->reg_cache->reg_list[regno];
+		if (!r->exist)
+			continue;
+		buf_set_u64(buf, 0, info->xlen, algorithm_info->saved_gpr[regno - 1]);
+		retval = r->type->set(r, buf);
+		if (retval != ERROR_OK) {
 			LOG_TARGET_ERROR(target, "set(%s) failed", r->name);
-			return ERROR_FAIL;
+			return retval;
 		}
 	}
 
@@ -3735,7 +4014,7 @@ static int riscv_run_algorithm(struct target *target, int num_mem_params,
 	for (int i = 0; i < num_mem_params; i++) {
 		if (mem_params[i].direction == PARAM_IN ||
 				mem_params[i].direction == PARAM_IN_OUT) {
-			int retval = target_read_buffer(target, mem_params[i].address, mem_params[i].size,
+			retval = target_read_buffer(target, mem_params[i].address, mem_params[i].size,
 					mem_params[i].value);
 			if (retval != ERROR_OK) {
 				LOG_TARGET_ERROR(target, "Couldn't read output mem param from the memory, "
@@ -3812,13 +4091,17 @@ static int riscv_checksum_memory(struct target *target,
 	buf_set_u64(reg_params[0].value, 0, xlen, address);
 	buf_set_u64(reg_params[1].value, 0, xlen, count);
 
+	struct riscv_algorithm algorithm_info = {
+		.common_magic = RISCV_COMMON_MAGIC,
+	};
+
 	/* 20 second timeout/megabyte */
 	unsigned int timeout = 20000 * (1 + (count / (1024 * 1024)));
 
 	retval = target_run_algorithm(target, 0, NULL, 2, reg_params,
 			crc_algorithm->address,
 			0,	/* Leave exit point unspecified because we don't know. */
-			timeout, NULL);
+			timeout, &algorithm_info);
 
 	if (retval == ERROR_OK)
 		*checksum = buf_get_u32(reg_params[0].value, 0, 32);
@@ -3846,7 +4129,7 @@ static int riscv_poll_hart(struct target *target, enum riscv_next_action *next_a
 {
 	RISCV_INFO(r);
 
-	LOG_TARGET_DEBUG(target, "polling, target->state=%d", target->state);
+	LOG_TARGET_DEBUG_IO(target, "polling, target->state=%d", target->state);
 
 	*next_action = RPH_NONE;
 
@@ -3901,28 +4184,28 @@ static int riscv_poll_hart(struct target *target, enum riscv_next_action *next_a
 			LOG_TARGET_DEBUG(target, "  triggered a halt; previous_target_state=%d",
 				previous_target_state);
 			target->state = TARGET_HALTED;
+			enum semihosting_result semihosting_res = SEMIHOSTING_NONE;
 			enum riscv_halt_reason halt_reason = riscv_halt_reason(target);
-			if (set_debug_reason(target, halt_reason) != ERROR_OK)
-				return ERROR_FAIL;
+			int retval = set_debug_reason(target, halt_reason, &semihosting_res);
+			if (retval != ERROR_OK)
+				return retval;
 
-			if (halt_reason == RISCV_HALT_EBREAK) {
-				int retval;
-				/* Detect if this EBREAK is a semihosting request. If so, handle it. */
-				switch (riscv_semihosting(target, &retval)) {
-				case SEMIHOSTING_NONE:
-					break;
-				case SEMIHOSTING_WAITING:
-					/* This hart should remain halted. */
-					*next_action = RPH_REMAIN_HALTED;
-					break;
-				case SEMIHOSTING_HANDLED:
-					/* This hart should be resumed, along with any other
-					* harts that halted due to haltgroups. */
-					*next_action = RPH_RESUME;
-					return ERROR_OK;
-				case SEMIHOSTING_ERROR:
-					return retval;
-				}
+			switch (semihosting_res) {
+			case SEMIHOSTING_NONE:
+				/* Not halted for a semihosting call; fall through to
+				 * normal halted handling below. */
+				break;
+			case SEMIHOSTING_WAITING:
+				/* This hart should remain halted. */
+				*next_action = RPH_REMAIN_HALTED;
+				break;
+			case SEMIHOSTING_HANDLED:
+				/* This hart should be resumed, along with any other
+				* harts that halted due to haltgroups. */
+				*next_action = RPH_RESUME;
+				return ERROR_OK;
+			case SEMIHOSTING_ERROR:
+				return retval;
 			}
 
 			if (r->handle_became_halted &&
@@ -4023,7 +4306,7 @@ exit:
 /*** OpenOCD Interface ***/
 int riscv_openocd_poll(struct target *target)
 {
-	LOG_TARGET_DEBUG(target, "Polling all harts.");
+	LOG_TARGET_DEBUG_IO(target, "Polling all harts.");
 
 	struct riscv_info *i = riscv_info(target);
 
@@ -4048,6 +4331,7 @@ int riscv_openocd_poll(struct target *target)
 	unsigned int should_resume = 0;
 	unsigned int halted = 0;
 	unsigned int running = 0;
+	unsigned int running_under_debug = 0;
 	unsigned int cause_groups = 0;
 	struct target_list *entry;
 	foreach_smp_target(entry, targets) {
@@ -4072,6 +4356,8 @@ int riscv_openocd_poll(struct target *target)
 			if (t->state == TARGET_RUNNING ||
 				t->state == TARGET_DEBUG_RUNNING)
 				running++;
+			if (t->state == TARGET_DEBUG_RUNNING)
+				running_under_debug++;
 			break;
 		case RPH_REMAIN_HALTED:
 			should_remain_halted++;
@@ -4082,7 +4368,7 @@ int riscv_openocd_poll(struct target *target)
 		}
 	}
 
-	LOG_TARGET_DEBUG(target, "should_remain_halted=%d, should_resume=%d",
+	LOG_TARGET_DEBUG_IO(target, "should_remain_halted=%d, should_resume=%d",
 				should_remain_halted, should_resume);
 	if (should_remain_halted && should_resume) {
 		LOG_TARGET_WARNING(target, "%d harts should remain halted, and %d should resume.",
@@ -4095,6 +4381,12 @@ int riscv_openocd_poll(struct target *target)
 	} else if (should_resume) {
 		LOG_TARGET_DEBUG(target, "resume all");
 		riscv_resume(target, true, 0, 0, 0, false);
+	} else if (halted && running && (running_under_debug == running)) {
+		/* We don't consider the state inconsistent when all running harts are running under debug
+		   control (state == TARGET_DEBUG_RUNNING), to avoid causing early abort of long-running
+		   algorithms run on a single core under SMP. */
+		LOG_TARGET_DEBUG(target, "SMP group is running under debug control: %u halted, %u running",
+					halted, running);
 	} else if (halted && running) {
 		LOG_TARGET_DEBUG(target, "SMP group is in inconsistent state: %u halted, %u running",
 					halted, running);
@@ -4332,21 +4624,42 @@ COMMAND_HANDLER(riscv_set_reset_timeout_sec)
 	return ERROR_OK;
 }
 
-COMMAND_HANDLER(riscv_set_mem_access)
+COMMAND_HANDLER(riscv_mem_access)
 {
 	struct target *target = get_current_target(CMD_CTX);
 	RISCV_INFO(r);
-	int progbuf_cnt = 0;
-	int sysbus_cnt = 0;
-	int abstract_cnt = 0;
 
-	if (CMD_ARGC < 1 || CMD_ARGC > RISCV_MEM_ACCESS_MAX_METHODS_NUM) {
-		command_print(CMD, "Command takes 1 to %d parameters",
-				RISCV_MEM_ACCESS_MAX_METHODS_NUM);
-		return ERROR_COMMAND_ARGUMENT_INVALID;
+	if (CMD_ARGC == 0) {
+		for (unsigned int i = 0; i < r->num_enabled_mem_access_methods; i++) {
+			if (i > 0)
+				command_print_sameline(CMD, " ");
+
+			switch (r->mem_access_methods[i]) {
+			case RISCV_MEM_ACCESS_PROGBUF:
+				command_print_sameline(CMD, "progbuf");
+				break;
+			case RISCV_MEM_ACCESS_SYSBUS:
+				command_print_sameline(CMD, "sysbus");
+				break;
+			case RISCV_MEM_ACCESS_ABSTRACT:
+				command_print_sameline(CMD, "abstract");
+				break;
+			default:
+				command_print(CMD, "BUG: invalid memory access type");
+				return ERROR_FAIL;
+			}
+		}
+		return ERROR_OK;
 	}
 
-	/* Check argument validity */
+	if (CMD_ARGC > RISCV_MEM_ACCESS_MAX_METHODS_NUM)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	unsigned int progbuf_cnt = 0;
+	unsigned int sysbus_cnt = 0;
+	unsigned int abstract_cnt = 0;
+
+	// Check argument validity.
 	for (unsigned int i = 0; i < CMD_ARGC; i++) {
 		if (strcmp("progbuf", CMD_ARGV[i]) == 0) {
 			progbuf_cnt++;
@@ -4355,17 +4668,17 @@ COMMAND_HANDLER(riscv_set_mem_access)
 		} else if (strcmp("abstract", CMD_ARGV[i]) == 0) {
 			abstract_cnt++;
 		} else {
-			LOG_ERROR("Unknown argument '%s'. "
-				"Must be one of: 'progbuf', 'sysbus' or 'abstract'.", CMD_ARGV[i]);
-			return ERROR_COMMAND_SYNTAX_ERROR;
+			command_print(CMD, "unknown method '%s', "
+				"must be one of: 'progbuf', 'sysbus' or 'abstract'", CMD_ARGV[i]);
+			return ERROR_COMMAND_ARGUMENT_INVALID;
 		}
 	}
 	if (progbuf_cnt > 1 || sysbus_cnt > 1 || abstract_cnt > 1) {
-		LOG_ERROR("Syntax error - duplicate arguments to `riscv set_mem_access`.");
-		return ERROR_COMMAND_SYNTAX_ERROR;
+		command_print(CMD, "duplicate memory access methods");
+		return ERROR_COMMAND_ARGUMENT_INVALID;
 	}
 
-	/* Args are valid, store them */
+	// Arguments are valid, store them.
 	r->num_enabled_mem_access_methods = CMD_ARGC;
 	for (unsigned int i = 0; i < CMD_ARGC; i++) {
 		if (strcmp("progbuf", CMD_ARGV[i]) == 0)
@@ -4376,13 +4689,22 @@ COMMAND_HANDLER(riscv_set_mem_access)
 			r->mem_access_methods[i] = RISCV_MEM_ACCESS_ABSTRACT;
 	}
 
-	/* Reset warning flags */
+	// Reset warning flags.
 	for (size_t i = 0; i < RISCV_MEM_ACCESS_MAX_METHODS_NUM; ++i)
 		r->mem_access_warn[i] = true;
 
 	return ERROR_OK;
 }
 
+COMMAND_HANDLER(riscv_set_mem_access)
+{
+	LOG_WARNING("DEPRECATED! use 'mem_access' not 'set_mem_access'");
+
+	if (CMD_ARGC == 0)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	return CALL_COMMAND_HANDLER(riscv_mem_access);
+}
 
 static bool parse_csr_address(const char *reg_address_str, unsigned int *reg_addr)
 {
@@ -5245,6 +5567,7 @@ COMMAND_HANDLER(handle_repeat_read)
 	}
 	const struct riscv_mem_access_args args = {
 		.address = address,
+		.mode = RISCV_MODE_M,
 		.read_buffer = buffer,
 		.size = size,
 		.count = count,
@@ -5641,7 +5964,7 @@ static const struct command_registration riscv_exec_command_handlers[] = {
 		.handler = handle_repeat_read,
 		.mode = COMMAND_ANY,
 		.usage = "count address [size=4]",
-		.help = "Repeatedly read the value at address."
+		.help = "Repeatedly read the value at the given physical address."
 	},
 	{
 		.name = "set_command_timeout_sec",
@@ -5662,7 +5985,14 @@ static const struct command_registration riscv_exec_command_handlers[] = {
 		.handler = riscv_set_mem_access,
 		.mode = COMMAND_ANY,
 		.usage = "method1 [method2] [method3]",
-		.help = "Set which memory access methods shall be used and in which order "
+		.help = "DEPRECATED: Use 'riscv mem_access' instead."
+	},
+	{
+		.name = "mem_access",
+		.handler = riscv_mem_access,
+		.mode = COMMAND_ANY,
+		.usage = "[method1 [method2 [method3]]]",
+		.help = "Configure which memory access methods shall be used and in which order "
 			"of priority. Method can be one of: 'progbuf', 'sysbus' or 'abstract'."
 	},
 	{
@@ -5911,6 +6241,9 @@ static const struct command_registration riscv_command_handlers[] = {
 		.usage = "",
 		.chain = semihosting_common_handlers
 	},
+	{
+		.chain = rtt_target_command_handlers,
+	},
 	COMMAND_REGISTRATION_DONE
 };
 
@@ -5925,6 +6258,31 @@ static unsigned int riscv_data_bits(struct target *target)
 	if (r->data_bits)
 		return r->data_bits(target);
 	return riscv_xlen(target);
+}
+
+static int riscv_insn_set(struct command_invocation *cmd,
+	struct target *target, const char **insn_set)
+{
+	if (!target_was_examined(target)) {
+		command_print(cmd, "[%s] target not examined yet", target_name(target));
+		return ERROR_TARGET_NOT_EXAMINED;
+	}
+
+	switch (riscv_xlen(target)) {
+	case 32:
+		*insn_set = "riscv32";
+		break;
+
+	case 64:
+		*insn_set = "riscv64";
+		break;
+
+	default:
+		command_print(cmd, "[%s] unsupported instruction set", target_name(target));
+		return ERROR_FAIL;
+	}
+
+	return ERROR_OK;
 }
 
 struct target_type riscv_target = {
@@ -5969,12 +6327,15 @@ struct target_type riscv_target = {
 
 	.arch_state = riscv_arch_state,
 
-	.run_algorithm = riscv_run_algorithm,
+	.start_algorithm = riscv_start_algorithm,
+	.wait_algorithm = riscv_wait_algorithm,
 
 	.commands = riscv_command_handlers,
 
 	.address_bits = riscv_xlen_nonconst,
-	.data_bits = riscv_data_bits
+	.data_bits = riscv_data_bits,
+
+	.insn_set = riscv_insn_set,
 };
 
 /*** RISC-V Interface ***/
@@ -6082,9 +6443,8 @@ static int riscv_step_rtos_hart(struct target *target)
 	return ERROR_OK;
 }
 
-bool riscv_supports_extension(const struct target *target, char letter)
+static bool misa_check_extension(riscv_reg_t misa, char letter)
 {
-	RISCV_INFO(r);
 	unsigned int num;
 	if (letter >= 'a' && letter <= 'z')
 		num = letter - 'a';
@@ -6092,7 +6452,25 @@ bool riscv_supports_extension(const struct target *target, char letter)
 		num = letter - 'A';
 	else
 		return false;
-	return r->misa & BIT(num);
+
+	return misa & BIT(num);
+}
+
+int riscv_extension_enabled(struct target *target, char letter, bool *is_enabled)
+{
+	riscv_reg_t misa;
+	int retval = riscv_reg_get(target, &misa, GDB_REGNO_MISA);
+	if (retval != ERROR_OK)
+		return retval;
+	*is_enabled = misa_check_extension(misa, letter);
+	return ERROR_OK;
+}
+
+bool riscv_supports_extension(const struct target *target, char letter)
+{
+	RISCV_INFO(r);
+
+	return misa_check_extension(r->misa, letter);
 }
 
 unsigned int riscv_xlen(const struct target *target)
@@ -6313,6 +6691,15 @@ int riscv_enumerate_triggers(struct target *target)
 
 		if (disable_trigger_if_dmode(target, tdata1) != ERROR_OK)
 			return ERROR_FAIL;
+	}
+
+	if (t == ARRAY_SIZE(r->trigger_tinfo)) {
+		result = check_if_trigger_exists(target, t);
+		if (result == ERROR_FAIL)
+			return ERROR_FAIL;
+		if (result == ERROR_OK)
+			LOG_TARGET_WARNING(target, "Target has more than %zu triggers; ignoring remaining triggers",
+					ARRAY_SIZE(r->trigger_tinfo));
 	}
 
 	if (riscv_reg_set(target, GDB_REGNO_TSELECT, orig_tselect) != ERROR_OK)

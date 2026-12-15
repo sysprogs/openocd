@@ -16,6 +16,7 @@
 
 #include <stdint.h>
 #include <helper/system.h>
+#include <helper/bits.h>
 
 /* MIN,MAX macros */
 #ifndef MIN
@@ -48,21 +49,6 @@ struct timeval {
 };
 
 #endif	/* _TIMEVAL_DEFINED */
-
-#endif
-
-/* gettimeofday() */
-#ifndef HAVE_GETTIMEOFDAY
-
-#ifdef _WIN32
-struct timezone {
-	int tz_minuteswest;
-	int tz_dsttime;
-};
-#endif
-struct timezone;
-
-int gettimeofday(struct timeval *tv, struct timezone *tz);
 
 #endif
 
@@ -141,6 +127,7 @@ struct sockaddr_un {
 #endif
 
 #if IS_MINGW == 1
+#if defined(__x86_64__) || defined(__i386__)
 static inline unsigned char inb(unsigned short int port)
 {
 	unsigned char _v;
@@ -152,6 +139,7 @@ static inline void outb(unsigned char value, unsigned short int port)
 {
 	__asm__ __volatile__ ("outb %b0,%w1" : : "a" (value), "Nd" (port));
 }
+#endif
 
 /* mingw does not have ffs, so use gcc builtin types */
 #define ffs __builtin_ffs
@@ -161,6 +149,18 @@ static inline void outb(unsigned char value, unsigned short int port)
 int win_select(int max_fd, fd_set *rfds, fd_set *wfds, fd_set *efds, struct timeval *tv);
 
 #endif	/* _WIN32 */
+
+/* Socket descriptor is unsigned on Windows.
+ * Add a cast to prevent sign mismatch warnings (-Wsign-compare). */
+#ifdef _WIN32
+#define OCD_FD_SET(fd, set) FD_SET((SOCKET)(fd), (set))
+#define OCD_FD_CLR(fd, set) FD_CLR((SOCKET)(fd), (set))
+#define OCD_FD_ISSET(fd, set) FD_ISSET((SOCKET)(fd), (set))
+#else
+#define OCD_FD_SET(fd, set) FD_SET((fd), (set))
+#define OCD_FD_CLR(fd, set) FD_CLR((fd), (set))
+#define OCD_FD_ISSET(fd, set) FD_ISSET((fd), (set))
+#endif
 
 /* generic socket functions for Windows and Posix */
 static inline int write_socket(int handle, const void *buffer, unsigned int count)
@@ -239,6 +239,20 @@ static inline int socket_recv_timeout(int fd, unsigned long timeout_msec)
 #endif
 }
 
+static inline int socket_send_timeout(int fd, unsigned long timeout_msec)
+{
+#ifdef _WIN32
+	DWORD timeout = timeout_msec;
+	return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout,
+			sizeof(timeout));
+#else
+	struct timeval tv;
+	tv.tv_sec = timeout_msec / 1000;
+	tv.tv_usec = (timeout_msec % 1000) * 1000;
+	return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
+#endif
+}
+
 #ifndef HAVE_ELF_H
 
 typedef uint32_t Elf32_Addr;
@@ -246,6 +260,7 @@ typedef uint16_t Elf32_Half;
 typedef uint32_t Elf32_Off;
 typedef uint32_t Elf32_Word;
 typedef uint32_t Elf32_Size;
+typedef uint16_t Elf32_Section;
 
 #define EI_NIDENT   16
 
@@ -299,6 +314,34 @@ typedef struct {
 #define EI_DATA			5		/* Data encoding byte index */
 #define ELFDATA2LSB		1		/* 2's complement, little endian */
 #define ELFDATA2MSB		2		/* 2's complement, big endian */
+
+typedef struct {
+	Elf32_Word sh_name;			/* Section name (string tbl index) */
+	Elf32_Word sh_type;			/* Section type */
+	Elf32_Word sh_flags;		/* Section flags */
+	Elf32_Addr sh_addr;			/* Section virtual addr at execution */
+	Elf32_Off sh_offset;		/* Section file offset */
+	Elf32_Word sh_size;			/* Section size in bytes */
+	Elf32_Word sh_link;			/* Link to another section */
+	Elf32_Word sh_info;			/* Additional section information */
+	Elf32_Word sh_addralign;	/* Section alignment */
+	Elf32_Word sh_entsize;		/* Entry size if section holds table */
+} Elf32_Shdr;
+
+#define SHT_SYMTAB	  2		/* Symbol table */
+
+#define SHF_WRITE	     BIT(0)	/* Writable */
+#define SHF_ALLOC	     BIT(1)	/* Occupies memory during execution */
+#define SHF_EXECINSTR	 BIT(2)	/* Executable */
+
+typedef struct {
+	Elf32_Word st_name;		/* Symbol name (string tbl index) */
+	Elf32_Addr st_value;	/* Symbol value */
+	Elf32_Word st_size;		/* Symbol size */
+	unsigned char st_info;	/* Symbol type and binding */
+	unsigned char st_other;	/* Symbol visibility */
+	Elf32_Section st_shndx;	/* Section index */
+} Elf32_Sym;
 
 typedef struct {
 	Elf32_Word p_type;		/* Segment type */

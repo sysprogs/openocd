@@ -47,7 +47,35 @@ proc find {filename} {
 		return $t
 	}
 
-	foreach vendor {gigadevice nordic sifive st ti} {
+	foreach vendor {
+		adi
+		altera
+		andestech
+		bouffalolab
+		broadcom
+		espressif
+		gigadevice
+		hisilicon
+		infineon
+		lattice
+		microchip
+		nordic
+		nuvoton
+		nxp
+		onsemi
+		qualcomm
+		raspberrypi
+		realtek
+		rockchip
+		samsung
+		sifive
+		silabs
+		st
+		synwit
+		ti
+		toshiba
+		quicklogic
+	} {
 		# - path/to/a/certain/config_file
 		# replaced either with
 		# - path/to/a/certain/${vendor}/config_file

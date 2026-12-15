@@ -74,6 +74,11 @@ enum tap_state tap_get_state(void);
 void tap_set_end_state(enum tap_state new_end_state);
 
 /**
+ * Similar as tap_set_end_state(), checks new_end_state is stable.
+ * @returns ERROR_JTAG_NOT_STABLE_STATE if the state is not stable. */
+int tap_set_end_state_stable(enum tap_state new_end_state);
+
+/**
  * For more information, @see tap_set_end_state
  * @return enum tap_state - The state the TAPs should be in at completion of the current TAP operation.
  */
@@ -134,6 +139,9 @@ int tap_move_ndx(enum tap_state astate);
  */
 bool tap_is_state_stable(enum tap_state astate);
 
+/** returns true if the \a state is TAP_DRSHIFT or TAP_IRSHIFT */
+bool tap_is_shift_state(enum tap_state state);
+
 /**
  * Function tap_state_transition
  * takes a current TAP state and returns the next state according to the tms value.
@@ -142,6 +150,12 @@ bool tap_is_state_stable(enum tap_state astate);
  * @return enum tap_state - the next state a TAP would enter.
  */
 enum tap_state tap_state_transition(enum tap_state current_state, bool tms);
+
+static inline bool tap_is_state_next(enum tap_state from, enum tap_state to)
+{
+	return tap_state_transition(from, false) == to
+		|| tap_state_transition(from, true) == to;
+}
 
 /** Allow switching between old and new TMS tables. @see tap_get_tms_path */
 void tap_use_new_tms_table(bool use_new);
@@ -194,6 +208,18 @@ struct jtag_interface {
 	 */
 
 	int (*execute_queue)(struct jtag_command *cmd_queue);
+
+	/**
+	 * Set cJTAG scan format
+	 * Not called until the driver is initialized.
+	 * During the driver init get the format by cjtag_get_scfmt()
+	 * If the adapter does not support changing the format on the fly
+	 * leave NULL.
+	 *
+	 * @param fmt the scan format immediately switch to.
+	 * @returns ERROR_OK on success, or an error code on failure.
+	 */
+	int (*set_cjtag_scfmt)(enum cjtag_scfmt fmt);
 };
 
 /**
@@ -264,32 +290,55 @@ struct adapter_driver {
 	int (*reset)(int srst, int trst);
 
 	/**
-	 * Set the interface speed.
-	 * @param speed The new interface speed setting.
+	 * Converts the adapter clock speed to an adapter specific value.
+	 * Can be NULL if the adapter driver does not need a conversion
+	 * and set_speed() method accepts the frequency in kHz.
+	 *
+	 * @param khz The desired speed in kHz or 0 for RTCK
+	 *		Ensure the real clock speed is not higher than @a khz
+	 *		or emit warning if the lowest possible speed is higher.
+	 * @param adapter_specific On return contains a value used for setting
+	 *		the speed in the adapter driver. It can be the divisor of some
+	 *		base frequency, the index to the table of speeds,
+	 *		bit flags or the plain frequency in any units.
 	 * @returns ERROR_OK on success, or an error code on failure.
-	 */
-	int (*speed)(int speed);
-
-	/**
-	 * Returns JTAG maximum speed for KHz. 0 = RTCK. The function returns
-	 *  a failure if it can't support the KHz/RTCK.
+	 *		The function returns a failure if it can't support RTCK.
 	 *
 	 *  WARNING!!!! if RTCK is *slow* then think carefully about
 	 *  whether you actually want to support this in the driver.
 	 *  Many target scripts are written to handle the absence of RTCK
 	 *  and use a fallback kHz TCK.
-	 * @returns ERROR_OK on success, or an error code on failure.
 	 */
-	int (*khz)(int khz, int *jtag_speed);
+	int (*convert_speed)(unsigned int khz, unsigned int *adapter_specific);
 
 	/**
-	 * Calculate the clock frequency (in KHz) for the given @a speed.
-	 * @param speed The desired interface speed setting.
-	 * @param khz On return, contains the speed in KHz (0 for RTCK).
-	 * @returns ERROR_OK on success, or an error code if the
-	 * interface cannot support the specified speed (KHz or RTCK).
+	 * Set the adapter speed.
+	 * Must be NULL if the adapter does not support configurable speed.
+	 *
+	 * @param adapter_specific The new speed setting in adapter
+	 *		specific format obtained from convert_speed()
+	 *		or frequency in kHz if convert_speed() method is NULL
+	 * @returns ERROR_OK on success, or an error code on failure.
 	 */
-	int (*speed_div)(int speed, int *khz);
+	int (*set_speed)(unsigned int adapter_specific);
+
+	/**
+	 * Calculate the real adapter clock frequency (in kHz) for
+	 * the given @a adapter_specific value. Alternatively can
+	 * ignore @a adapter_specific value and return the real adapter
+	 * frequency remembered from the last call of set_speed() method.
+	 * Can be NULL if the real clock frequency is unknown.
+	 * If the adapter driver defines a convert_speed() method
+	 * which sets adapter_specific value to the real speed in kHz,
+	 * set this method to &adapter_copy_real_speed
+	 *
+	 * @param adapter_specific The adapter specific speed value
+	 *		obtained from convert_speed().
+	 * @param khz On return, contains the speed in kHz (0 for RTCK).
+	 * @returns ERROR_OK on success, or an error code if the
+	 * interface cannot support the specified speed (kHz or RTCK).
+	 */
+	int (*get_real_speed)(unsigned int adapter_specific, unsigned int *khz);
 
 	/**
 	 * Read and clear the power dropout flag. Note that a power dropout
@@ -363,6 +412,14 @@ struct adapter_driver {
 	const struct swim_driver *swim_ops;
 };
 
+/**
+ * A trivial helper to use as get_real_speed adapter driver method.
+ * Use if the adapter driver defines a convert_speed() method
+ * which sets adapter_specific value to the real speed in kHz.
+ * The helper copies this value to *out_speed_khz output.
+ */
+int adapter_copy_real_speed(unsigned int speed_khz, unsigned int *out_speed_khz);
+
 int adapter_resets(int assert_trst, int assert_srst);
 int adapter_assert_reset(void);
 int adapter_deassert_reset(void);
@@ -381,11 +438,13 @@ extern struct adapter_driver bcm2835gpio_adapter_driver;
 extern struct adapter_driver picoprobe_adapter_driver;
 extern struct adapter_driver buspirate_adapter_driver;
 extern struct adapter_driver ch347_adapter_driver;
+extern struct adapter_driver cklink_adapter_driver;
 extern struct adapter_driver cmsis_dap_adapter_driver;
 extern struct adapter_driver dmem_dap_adapter_driver;
 extern struct adapter_driver dummy_adapter_driver;
 extern struct adapter_driver ep93xx_adapter_driver;
 extern struct adapter_driver esp_usb_adapter_driver;
+extern struct adapter_driver eud_adapter_driver;
 extern struct adapter_driver ft232r_adapter_driver;
 extern struct adapter_driver ftdi_adapter_driver;
 extern struct adapter_driver gw16012_adapter_driver;

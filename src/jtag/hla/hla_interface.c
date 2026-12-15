@@ -26,8 +26,6 @@
 static struct hl_interface hl_if = {
 	.param = {
 		.device_desc = NULL,
-		.vid = { 0 },
-		.pid = { 0 },
 		.transport = HL_TRANSPORT_UNKNOWN,
 		.connect_under_reset = false,
 		.use_stlink_tcp = false,
@@ -144,7 +142,7 @@ int hl_interface_init_reset(void)
 	return ERROR_OK;
 }
 
-static int hl_interface_khz(int khz, int *jtag_speed)
+static int hl_interface_convert_speed(unsigned int khz, unsigned int *jtag_speed)
 {
 	if (!hl_if.layout->api->speed)
 		return ERROR_OK;
@@ -153,13 +151,7 @@ static int hl_interface_khz(int khz, int *jtag_speed)
 	return ERROR_OK;
 }
 
-static int hl_interface_speed_div(int speed, int *khz)
-{
-	*khz = speed;
-	return ERROR_OK;
-}
-
-static int hl_interface_speed(int speed)
+static int hl_interface_set_speed(unsigned int speed)
 {
 	if (!hl_if.layout->api->speed)
 		return ERROR_OK;
@@ -248,33 +240,6 @@ COMMAND_HANDLER(hl_interface_handle_layout_command)
 	return ERROR_FAIL;
 }
 
-COMMAND_HANDLER(hl_interface_handle_vid_pid_command)
-{
-	if (CMD_ARGC > HLA_MAX_USB_IDS * 2) {
-		LOG_WARNING("ignoring extra IDs in hla_vid_pid "
-			"(maximum is %d pairs)", HLA_MAX_USB_IDS);
-		CMD_ARGC = HLA_MAX_USB_IDS * 2;
-	}
-	if (CMD_ARGC < 2 || (CMD_ARGC & 1)) {
-		LOG_WARNING("incomplete hla_vid_pid configuration directive");
-		return ERROR_COMMAND_SYNTAX_ERROR;
-	}
-
-	unsigned int i;
-	for (i = 0; i < CMD_ARGC; i += 2) {
-		COMMAND_PARSE_NUMBER(u16, CMD_ARGV[i], hl_if.param.vid[i / 2]);
-		COMMAND_PARSE_NUMBER(u16, CMD_ARGV[i + 1], hl_if.param.pid[i / 2]);
-	}
-
-	/*
-	 * Explicitly terminate, in case there are multiple instances of
-	 * hla_vid_pid.
-	 */
-	hl_if.param.vid[i / 2] = hl_if.param.pid[i / 2] = 0;
-
-	return ERROR_OK;
-}
-
 COMMAND_HANDLER(hl_interface_handle_stlink_backend_command)
 {
 	/* default values */
@@ -331,13 +296,6 @@ static const struct command_registration hl_interface_subcommand_handlers[] = {
 	 .usage = "layout_name",
 	 },
 	{
-	 .name = "vid_pid",
-	 .handler = &hl_interface_handle_vid_pid_command,
-	 .mode = COMMAND_CONFIG,
-	 .help = "the vendor and product ID of the adapter",
-	 .usage = "(vid pid)*",
-	 },
-	{
 	 .name = "stlink_backend",
 	 .handler = &hl_interface_handle_stlink_backend_command,
 	 .mode = COMMAND_CONFIG,
@@ -374,9 +332,9 @@ struct adapter_driver hl_adapter_driver = {
 	.init = hl_interface_init,
 	.quit = hl_interface_quit,
 	.reset = hl_interface_reset,
-	.speed = &hl_interface_speed,
-	.khz = &hl_interface_khz,
-	.speed_div = &hl_interface_speed_div,
+	.convert_speed = &hl_interface_convert_speed,
+	.set_speed = &hl_interface_set_speed,
+	.get_real_speed = adapter_copy_real_speed,
 	.config_trace = &hl_interface_config_trace,
 	.poll_trace = &hl_interface_poll_trace,
 

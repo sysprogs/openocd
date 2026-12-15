@@ -99,6 +99,8 @@ static unsigned int jtag_ntrst_delay;/* default to no nTRST delay */
 static unsigned int adapter_nsrst_assert_width;	/* width of assertion */
 static unsigned int jtag_ntrst_assert_width;	/* width of assertion */
 
+static enum cjtag_scfmt cjtag_scfmt;
+
 /**
  * Contains a single callback along with a pointer that will be passed
  * when an event occurs.
@@ -146,19 +148,16 @@ static bool jtag_poll_en = true;
 bool is_jtag_poll_safe(void)
 {
 	/* Polling can be disabled explicitly with set_enabled(false).
-	 * It can also be masked with mask().
-	 * It is also implicitly disabled while TRST is active and
-	 * while SRST is gating the JTAG clock.
-	 */
-	if (!jtag_poll_en)
+	 * It can also be masked with mask(). */
+	if (!jtag_poll_en || !jtag_poll)
 		return false;
 
-	if (!transport_is_jtag())
-		return jtag_poll;
-
-	if (!jtag_poll || jtag_trst != 0)
+	/* On JTAG transport it is also implicitly disabled while TRST is active */
+	if (transport_is_jtag() && jtag_trst == 1)
 		return false;
-	return jtag_srst == 0 || (jtag_reset_config & RESET_SRST_NO_GATING);
+
+	/* On any transport while SRST is gating the JTAG clock or other debug HW */
+	return jtag_srst != 1 || (jtag_reset_config & RESET_SRST_NO_GATING);
 }
 
 bool jtag_poll_get_enabled(void)
@@ -249,21 +248,7 @@ struct jtag_tap *jtag_tap_by_string(const char *s)
 		t = t->next_tap;
 	}
 
-	/* no tap found by name, so try to parse the name as a number */
-	unsigned int n;
-	if (parse_uint(s, &n) != ERROR_OK)
-		return NULL;
-
-	/* FIXME remove this numeric fallback code late June 2010, along
-	 * with all info in the User's Guide that TAPs have numeric IDs.
-	 * Also update "scan_chain" output to not display the numbers.
-	 */
-	t = jtag_tap_by_position(n);
-	if (t)
-		LOG_WARNING("Specify TAP '%s' by name, not number %u",
-			t->dotted_name, n);
-
-	return t;
+	return NULL;
 }
 
 struct jtag_tap *jtag_tap_next_enabled(struct jtag_tap *p)
@@ -491,15 +476,15 @@ void jtag_add_tlr(void)
 
 /**
  * If supported by the underlying adapter, this clocks a raw bit sequence
- * onto TMS for switching between JTAG and SWD modes.
+ * onto TMS for switching between JTAG, cJTAG and SWD modes.
  *
  * DO NOT use this to bypass the integrity checks and logging provided
  * by the jtag_add_pathmove() and jtag_add_statemove() calls.
  *
  * @param nbits How many bits to clock out.
- * @param seq The bit sequence.  The LSB is bit 0 of seq[0].
- * @param state The JTAG tap state to record on completion.  Use
- *	TAP_INVALID to represent being in in SWD mode.
+ * @param seq The bit sequence. The LSB is bit 0 of seq[0].
+ * @param state The JTAG tap state to record on completion. Use
+ * TAP_INVALID to represent being in SWD mode.
  *
  * @todo Update naming conventions to stop assuming everything is JTAG.
  */
@@ -522,6 +507,10 @@ void jtag_add_pathmove(unsigned int num_states, const enum tap_state *path)
 {
 	enum tap_state cur_state = cmd_queue_cur_state;
 
+	// quit if there is nothing to do
+	if (num_states == 0)
+		return;
+
 	/* the last state has to be a stable state */
 	if (!tap_is_state_stable(path[num_states - 1])) {
 		LOG_ERROR("BUG: TAP path doesn't finish in a stable state");
@@ -536,8 +525,7 @@ void jtag_add_pathmove(unsigned int num_states, const enum tap_state *path)
 			return;
 		}
 
-		if (tap_state_transition(cur_state, true) != path[i] &&
-				tap_state_transition(cur_state, false) != path[i]) {
+		if (!tap_is_state_next(cur_state, path[i])) {
 			LOG_ERROR("BUG: %s -> %s isn't a valid TAP transition",
 				tap_state_name(cur_state), tap_state_name(path[i]));
 			jtag_set_error(ERROR_JTAG_TRANSITION_INVALID);
@@ -584,8 +572,7 @@ int jtag_add_statemove(enum tap_state goal_state)
 		}
 
 		jtag_add_pathmove(tms_count, moves);
-	} else if (tap_state_transition(cur_state, true)  == goal_state
-			|| tap_state_transition(cur_state, false) == goal_state)
+	} else if (tap_is_state_next(cur_state, goal_state))
 		jtag_add_pathmove(1, &goal_state);
 	else
 		return ERROR_FAIL;
@@ -613,6 +600,42 @@ void jtag_add_clocks(unsigned int num_cycles)
 		jtag_checks();
 		jtag_set_error(interface_jtag_add_clocks(num_cycles));
 	}
+}
+
+enum cjtag_scfmt cjtag_get_scfmt(void)
+{
+	return cjtag_scfmt;
+}
+
+int cjtag_set_scfmt(enum cjtag_scfmt scfmt)
+{
+	if (!is_adapter_initialized())
+		return ERROR_OK;
+
+	if (!adapter_driver->jtag_ops->set_cjtag_scfmt)
+		return ERROR_JTAG_NOT_IMPLEMENTED;
+
+	int retval = adapter_driver->jtag_ops->set_cjtag_scfmt(scfmt);
+	if (retval != ERROR_OK)
+		return retval;
+
+	cjtag_scfmt = scfmt;
+	return ERROR_OK;
+}
+
+int cjtag_add_escape_seq(unsigned int tms_edges)
+{
+	int retval = interface_cjtag_add_escape_seq(tms_edges);
+	if (retval != ERROR_OK)
+		return retval;
+
+	if (tms_edges >= 8) {
+		cmd_queue_cur_state = TAP_RESET;
+	} else {
+		bool tmsc = cmd_queue_cur_state == TAP_RESET;
+		cmd_queue_cur_state = tap_state_transition(cmd_queue_cur_state, tmsc);
+	}
+	return ERROR_OK;
 }
 
 static int adapter_system_reset(int req_srst)
@@ -1015,6 +1038,10 @@ int default_interface_jtag_execute_queue(void)
 			break;
 		case JTAG_TMS:
 			LOG_DEBUG_IO("JTAG TMS (TODO)");
+			break;
+		case CJTAG_ESCAPE_SEQ:
+			LOG_DEBUG_IO("CJTAG ESCAPE SEQ %u",
+						cmd->cmd.cjtag_escape_seq->tms_edges);
 			break;
 		default:
 			LOG_ERROR("Unknown JTAG command: %d", cmd->type);
@@ -1428,7 +1455,6 @@ static int jtag_validate_ircapture(void)
 				(tap->ir_length + 7) / tap->ir_length, tap->ir_capture_value);
 
 			retval = ERROR_JTAG_INIT_FAILED;
-			goto done;
 		}
 		LOG_DEBUG("%s: IR capture 0x%0*" PRIx64, jtag_tap_name(tap),
 			(tap->ir_length + 7) / tap->ir_length, val);

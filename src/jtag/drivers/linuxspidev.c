@@ -57,8 +57,17 @@
 #include <jtag/interface.h>
 #include <jtag/commands.h>
 
+#if BUILD_LINUXGPIOD
+#include "linuxgpiod.h"
+#endif
+
 // Number of bits per SPI exchange
 #define SPI_BITS 8
+
+/* Some transactions such as the JTAG to SWD transitions take extra space.
+ * Ensure queue buffers are always large enough to guarantee that these
+ * transactions can occur */
+#define MIN_QUEUE_BYTES 64
 
 // Time in uS after the last bit of transfer before deselecting the device
 #define SPI_DESELECT_DELAY 0
@@ -106,8 +115,9 @@ static uint8_t *queue_tx_buf;
 static uint8_t *queue_rx_buf;
 static uint8_t *tx_flip_buf;
 
+static int spidev_quit(void);
 static int spidev_swd_switch_seq(enum swd_special_seq seq);
-static void spidev_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk);
+static int spidev_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk);
 
 static void spi_exchange(const uint8_t *tx_data, uint8_t *rx_data, unsigned int len)
 {
@@ -180,35 +190,29 @@ static void spi_exchange(const uint8_t *tx_data, uint8_t *rx_data, unsigned int 
 	}
 }
 
-static int spidev_speed(int speed)
+static int spidev_set_speed(unsigned int speed_hz)
 {
-	uint32_t tmp_speed = speed;
+	uint32_t tmp_speed = speed_hz;
 
 	int ret = ioctl(spi_fd, SPI_IOC_WR_MAX_SPEED_HZ, &tmp_speed);
 	if (ret == -1) {
-		LOG_ERROR("Failed to set SPI %d speed", speed);
+		LOG_ERROR("Failed to set SPI %u speed", speed_hz);
 		return ERROR_FAIL;
 	}
 
-	spi_speed = speed;
+	spi_speed = speed_hz;
 
 	return ERROR_OK;
 }
 
-static int spidev_speed_div(int speed, int *khz)
-{
-	*khz = speed / 1000;
-	return ERROR_OK;
-}
-
-static int spidev_khz(int khz, int *jtag_speed)
+static int spidev_convert_speed(unsigned int khz, unsigned int *speed_hz)
 {
 	if (khz == 0) {
 		LOG_DEBUG("RCLK not supported");
 		return ERROR_FAIL;
 	}
 
-	*jtag_speed = khz * 1000;
+	*speed_hz = khz * 1000;
 	return ERROR_OK;
 }
 
@@ -250,6 +254,11 @@ static int spidev_alloc_queue(unsigned int new_queue_entries)
 
 	unsigned int new_queue_buf_size =
 		(new_queue_entries * (SWD_OP_BYTES + AP_DELAY_BYTES)) + END_IDLE_BYTES;
+	if (new_queue_buf_size < MIN_QUEUE_BYTES) {
+		LOG_INFO("Increasing queue buffer size from %u to minimum %u bytes",
+			new_queue_buf_size, MIN_QUEUE_BYTES);
+		new_queue_buf_size = MIN_QUEUE_BYTES;
+	}
 
 	queue_infos = realloc(queue_infos, sizeof(struct queue_info) * new_queue_entries);
 	if (!queue_infos)
@@ -295,14 +304,20 @@ static int spidev_init(void)
 		return ERROR_JTAG_INIT_FAILED;
 	}
 
+	int ret;
+#if BUILD_LINUXGPIOD
+	ret = linuxgpiod_helper_get_line(ADAPTER_GPIO_IDX_SRST);
+	if (ret != ERROR_OK)
+		goto out_error;
+#endif
+
 	// Open SPI device.
 	spi_fd = open(spi_path, O_RDWR);
 	if (spi_fd < 0) {
 		LOG_ERROR("Failed to open SPI port at %s", spi_path);
-		return ERROR_JTAG_INIT_FAILED;
+		goto out_error;
 	}
 
-	int ret;
 	// Set SPI mode.
 #ifdef SPI_IOC_WR_MODE32
 	ret = ioctl(spi_fd, SPI_IOC_WR_MODE32, &spi_mode);
@@ -310,7 +325,7 @@ static int spidev_init(void)
 	// Linux pre 3.15 does not support MODE32, use 8-bit ioctl
 	if (spi_mode & ~0xff) {
 		LOG_ERROR("SPI mode 0x%" PRIx32 ", system permits 8 bits only", spi_mode);
-		return ERROR_JTAG_INIT_FAILED;
+		goto out_error;
 	}
 
 	uint8_t mode = (uint8_t)spi_mode;
@@ -318,7 +333,7 @@ static int spidev_init(void)
 #endif
 	if (ret == -1) {
 		LOG_ERROR("Failed to set SPI mode 0x%" PRIx32, spi_mode);
-		return ERROR_JTAG_INIT_FAILED;
+		goto out_error;
 	}
 
 	// Set SPI bits per word.
@@ -326,7 +341,7 @@ static int spidev_init(void)
 	ret = ioctl(spi_fd, SPI_IOC_WR_BITS_PER_WORD, &spi_bits);
 	if (ret == -1) {
 		LOG_ERROR("Failed to set SPI %" PRIu8 " bits per transfer", spi_bits);
-		return ERROR_JTAG_INIT_FAILED;
+		goto out_error;
 	}
 
 	LOG_INFO("Opened SPI device at %s in mode 0x%" PRIx32 " with %" PRIu8 " bits ",
@@ -335,15 +350,24 @@ static int spidev_init(void)
 	if (max_queue_entries == 0) {
 		ret = spidev_alloc_queue(MAX_QUEUE_ENTRIES);
 		if (ret != ERROR_OK)
-			return ERROR_JTAG_INIT_FAILED;
+			goto out_error;
 	}
 
 	return ERROR_OK;
+
+out_error:
+	spidev_quit();
+
+	return ERROR_JTAG_INIT_FAILED;
 }
 
 static int spidev_quit(void)
 {
 	spidev_free_queue();
+
+#if BUILD_LINUXGPIOD
+	linuxgpiod_quit();
+#endif
 
 	if (spi_fd < 0)
 		return ERROR_OK;
@@ -485,16 +509,20 @@ static void spidev_swd_queue_cmd(uint8_t cmd, uint32_t *dst, uint32_t data, uint
 	queue_fill++;
 }
 
-static void spidev_swd_read_reg(uint8_t cmd, uint32_t *value, uint32_t ap_delay_clk)
+static int spidev_swd_read_reg(uint8_t cmd, uint32_t *value, uint32_t ap_delay_clk)
 {
 	assert(cmd & SWD_CMD_RNW);
 	spidev_swd_queue_cmd(cmd, value, 0, ap_delay_clk);
+
+	return ERROR_OK;	/* TODO: return error instead of queuing it */
 }
 
-static void spidev_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk)
+static int spidev_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk)
 {
 	assert(!(cmd & SWD_CMD_RNW));
 	spidev_swd_queue_cmd(cmd, NULL, value, ap_delay_clk);
+
+	return ERROR_OK;	/* TODO: return error instead of queuing it */
 }
 
 static int spidev_swd_switch_seq(enum swd_special_seq seq)
@@ -530,7 +558,7 @@ static int spidev_swd_switch_seq(enum swd_special_seq seq)
 		break;
 	default:
 		LOG_ERROR("Sequence %d not supported", seq);
-		return ERROR_FAIL;
+		return ERROR_NOT_IMPLEMENTED;
 	}
 
 	return ERROR_OK;
@@ -624,9 +652,11 @@ struct adapter_driver linuxspidev_adapter_driver = {
 
 	.init = spidev_init,
 	.quit = spidev_quit,
-	.speed = spidev_speed,
-	.khz = spidev_khz,
-	.speed_div = spidev_speed_div,
+	.convert_speed = spidev_convert_speed,
+	.set_speed = spidev_set_speed,
+#if BUILD_LINUXGPIOD
+	.reset = linuxgpiod_reset,
+#endif
 
 	.swd_ops = &spidev_swd,
 };

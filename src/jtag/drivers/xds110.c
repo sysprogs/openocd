@@ -657,26 +657,18 @@ static bool xds_execute(uint32_t out_length, uint32_t in_length,
 
 static bool xds_connect(void)
 {
-	bool success;
-
 	xds110.write_payload[0] = XDS_CONNECT;
 
-	success = xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool xds_disconnect(void)
 {
-	bool success;
-
 	xds110.write_payload[0] = XDS_DISCONNECT;
 
-	success = xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool xds_version(uint32_t *firmware_id, uint16_t *hardware_id)
@@ -705,48 +697,36 @@ static bool xds_set_tck_delay(uint32_t delay)
 {
 	uint8_t *delay_pntr = &xds110.write_payload[XDS_OUT_LEN + 0]; /* 32-bits */
 
-	bool success;
-
 	xds110.write_payload[0] = XDS_SET_TCK;
 
 	xds110_set_u32(delay_pntr, delay);
 
-	success = xds_execute(XDS_OUT_LEN + 4, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN + 4, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool xds_set_trst(uint8_t trst)
 {
 	uint8_t *trst_pntr = &xds110.write_payload[XDS_OUT_LEN + 0]; /* 8-bits */
 
-	bool success;
-
 	xds110.write_payload[0] = XDS_SET_TRST;
 
 	*trst_pntr = trst;
 
-	success = xds_execute(XDS_OUT_LEN + 1, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN + 1, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool xds_cycle_tck(uint32_t count)
 {
 	uint8_t *count_pntr = &xds110.write_payload[XDS_OUT_LEN + 0]; /* 32-bits */
 
-	bool success;
-
 	xds110.write_payload[0] = XDS_CYCLE_TCK;
 
 	xds110_set_u32(count_pntr, count);
 
-	success = xds_execute(XDS_OUT_LEN + 4, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN + 4, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool xds_goto_state(uint32_t state)
@@ -754,17 +734,13 @@ static bool xds_goto_state(uint32_t state)
 	uint8_t *state_pntr = &xds110.write_payload[XDS_OUT_LEN + 0]; /* 32-bits */
 	uint8_t *transit_pntr = &xds110.write_payload[XDS_OUT_LEN+4]; /* 32-bits */
 
-	bool success;
-
 	xds110.write_payload[0] = XDS_GOTO_STATE;
 
 	xds110_set_u32(state_pntr, state);
 	xds110_set_u32(transit_pntr, XDS_JTAG_TRANSIT_QUICKEST);
 
-	success = xds_execute(XDS_OUT_LEN+8, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN + 8, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool xds_jtag_scan(uint32_t shift_state, uint16_t shift_bits,
@@ -817,16 +793,12 @@ static bool xds_set_srst(uint8_t srst)
 {
 	uint8_t *srst_pntr = &xds110.write_payload[XDS_OUT_LEN + 0]; /* 8-bits */
 
-	bool success;
-
 	xds110.write_payload[0] = XDS_SET_SRST;
 
 	*srst_pntr = srst;
 
-	success = xds_execute(XDS_OUT_LEN + 1, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN + 1, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool cmapi_connect(uint32_t *idcode)
@@ -850,38 +822,26 @@ static bool cmapi_connect(uint32_t *idcode)
 
 static bool cmapi_disconnect(void)
 {
-	bool success;
-
 	xds110.write_payload[0] = CMAPI_DISCONNECT;
 
-	success = xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool cmapi_acquire(void)
 {
-	bool success;
-
 	xds110.write_payload[0] = CMAPI_ACQUIRE;
 
-	success = xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool cmapi_release(void)
 {
-	bool success;
-
 	xds110.write_payload[0] = CMAPI_RELEASE;
 
-	success = xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool cmapi_read_dap_reg(uint32_t type, uint32_t ap_num,
@@ -919,8 +879,6 @@ static bool cmapi_write_dap_reg(uint32_t type, uint32_t ap_num,
 	uint8_t *address_pntr = &xds110.write_payload[XDS_OUT_LEN + 2]; /* 8-bits */
 	uint8_t *value_pntr = &xds110.write_payload[XDS_OUT_LEN + 3]; /* 32-bits */
 
-	bool success;
-
 	if (!value)
 		return false;
 
@@ -931,62 +889,44 @@ static bool cmapi_write_dap_reg(uint32_t type, uint32_t ap_num,
 	*address_pntr = (uint8_t)(address & 0xff);
 	xds110_set_u32(value_pntr, *value);
 
-	success = xds_execute(XDS_OUT_LEN + 7, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN + 7, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool swd_connect(void)
 {
-	bool success;
-
 	xds110.write_payload[0] = SWD_CONNECT;
 
-	success = xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool swd_disconnect(void)
 {
-	bool success;
-
 	xds110.write_payload[0] = SWD_DISCONNECT;
 
-	success = xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool cjtag_connect(uint32_t format)
 {
 	uint8_t *format_pntr = &xds110.write_payload[XDS_OUT_LEN + 0]; /* 32-bits */
 
-	bool success;
-
 	xds110.write_payload[0] = CJTAG_CONNECT;
 
 	xds110_set_u32(format_pntr, format);
 
-	success = xds_execute(XDS_OUT_LEN + 4, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN + 4, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool cjtag_disconnect(void)
 {
-	bool success;
-
 	xds110.write_payload[0] = CJTAG_DISCONNECT;
 
-	success = xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool xds_set_supply(uint32_t voltage)
@@ -994,17 +934,13 @@ static bool xds_set_supply(uint32_t voltage)
 	uint8_t *volts_pntr = &xds110.write_payload[XDS_OUT_LEN + 0]; /* 32-bits */
 	uint8_t *source_pntr = &xds110.write_payload[XDS_OUT_LEN + 4]; /* 8-bits */
 
-	bool success;
-
 	xds110.write_payload[0] = XDS_SET_SUPPLY;
 
 	xds110_set_u32(volts_pntr, voltage);
 	*source_pntr = (uint8_t)(voltage != 0 ? 1 : 0);
 
-	success = xds_execute(XDS_OUT_LEN + 5, XDS_IN_LEN, DEFAULT_ATTEMPTS,
+	return xds_execute(XDS_OUT_LEN + 5, XDS_IN_LEN, DEFAULT_ATTEMPTS,
 				DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 static bool ocd_dap_request(uint8_t *dap_requests, uint32_t request_size,
@@ -1062,8 +998,6 @@ static bool ocd_pathmove(uint32_t num_states, uint8_t *path)
 	uint8_t *num_pntr = &xds110.write_payload[XDS_OUT_LEN + 0]; /* 32-bits */
 	uint8_t *path_pntr = &xds110.write_payload[XDS_OUT_LEN + 4];
 
-	bool success;
-
 	if (!path)
 		return false;
 
@@ -1073,10 +1007,8 @@ static bool ocd_pathmove(uint32_t num_states, uint8_t *path)
 
 	memcpy((void *)path_pntr, (void *)path, num_states);
 
-	success = xds_execute(XDS_OUT_LEN + 4 + num_states, XDS_IN_LEN,
+	return xds_execute(XDS_OUT_LEN + 4 + num_states, XDS_IN_LEN,
 				DEFAULT_ATTEMPTS, DEFAULT_TIMEOUT);
-
-	return success;
 }
 
 /***************************************************************************
@@ -1099,7 +1031,7 @@ static int xds110_swd_switch_seq(enum swd_special_seq seq)
 	switch (seq) {
 	case LINE_RESET:
 		LOG_ERROR("Sequence SWD line reset (%d) not supported", seq);
-		return ERROR_FAIL;
+		return ERROR_NOT_IMPLEMENTED;
 	case JTAG_TO_SWD:
 		LOG_DEBUG("JTAG-to-SWD");
 		xds110.is_swd_mode = false;
@@ -1131,7 +1063,7 @@ static int xds110_swd_switch_seq(enum swd_special_seq seq)
 		break;
 	default:
 		LOG_ERROR("Sequence %d not supported", seq);
-		return ERROR_FAIL;
+		return ERROR_NOT_IMPLEMENTED;
 	}
 
 	if (success)
@@ -1345,17 +1277,21 @@ static void xds110_swd_queue_cmd(uint8_t cmd, uint32_t *value)
 	}
 }
 
-static void xds110_swd_read_reg(uint8_t cmd, uint32_t *value,
+static int xds110_swd_read_reg(uint8_t cmd, uint32_t *value,
 	uint32_t ap_delay_clk)
 {
 	assert(cmd & SWD_CMD_RNW);
 	xds110_swd_queue_cmd(cmd, value);
+
+	return ERROR_OK;	/* TODO: return error instead of queuing it */
 }
-static void xds110_swd_write_reg(uint8_t cmd, uint32_t value,
+static int xds110_swd_write_reg(uint8_t cmd, uint32_t value,
 	uint32_t ap_delay_clk)
 {
 	assert(!(cmd & SWD_CMD_RNW));
 	xds110_swd_queue_cmd(cmd, &value);
+
+	return ERROR_OK;	/* TODO: return error instead of queuing it */
 }
 
 /***************************************************************************
@@ -1855,21 +1791,21 @@ static int xds110_execute_queue(struct jtag_command *cmd_queue)
 	return ERROR_OK;
 }
 
-static int xds110_speed(int speed)
+static int xds110_set_speed(unsigned int speed_khz)
 {
 	double freq_to_use;
 	uint32_t delay_count;
 	bool success;
 
-	if (speed == 0) {
+	if (speed_khz == 0) {
 		LOG_INFO("XDS110: RTCK not supported");
 		return ERROR_JTAG_NOT_IMPLEMENTED;
 	}
 
-	if (speed < XDS110_MIN_TCK_SPEED) {
+	if (speed_khz < XDS110_MIN_TCK_SPEED) {
 		LOG_INFO("XDS110: increase speed request: %d kHz to %d kHz minimum",
-			speed, XDS110_MIN_TCK_SPEED);
-		speed = XDS110_MIN_TCK_SPEED;
+			speed_khz, XDS110_MIN_TCK_SPEED);
+		speed_khz = XDS110_MIN_TCK_SPEED;
 	}
 
 	/* Older XDS110 firmware had inefficient scan routines and could only */
@@ -1877,21 +1813,21 @@ static int xds110_speed(int speed)
 	if (xds110.firmware < FAST_TCK_FIRMWARE_VERSION) {
 
 		/* Check for request for top speed or higher */
-		if (speed >= XDS110_MAX_SLOW_TCK_SPEED) {
+		if (speed_khz >= XDS110_MAX_SLOW_TCK_SPEED) {
 
 			/* Inform user that speed was adjusted down to max possible */
-			if (speed > XDS110_MAX_SLOW_TCK_SPEED) {
+			if (speed_khz > XDS110_MAX_SLOW_TCK_SPEED) {
 				LOG_INFO(
 					"XDS110: reduce speed request: %d kHz to %d kHz maximum",
-					speed, XDS110_MAX_SLOW_TCK_SPEED);
-				speed = XDS110_MAX_SLOW_TCK_SPEED;
+					speed_khz, XDS110_MAX_SLOW_TCK_SPEED);
+				speed_khz = XDS110_MAX_SLOW_TCK_SPEED;
 			}
 			delay_count = 0;
 
 		} else {
 
 			const double xds110_tck_pulse_increment = 66.0;
-			freq_to_use = speed * 1000; /* Hz */
+			freq_to_use = speed_khz * 1000; /* Hz */
 			delay_count = 0;
 
 			/* Calculate the delay count value */
@@ -1937,23 +1873,23 @@ static int xds110_speed(int speed)
 	/* and can now achieve a peak TCK frequency of 14000 kHz */
 	} else {
 
-		if (speed >= XDS110_MAX_FAST_TCK_SPEED) {
-			if (speed > XDS110_MAX_FAST_TCK_SPEED) {
+		if (speed_khz >= XDS110_MAX_FAST_TCK_SPEED) {
+			if (speed_khz > XDS110_MAX_FAST_TCK_SPEED) {
 				LOG_INFO(
 					"XDS110: reduce speed request: %d kHz to %d kHz maximum",
-					speed, XDS110_MAX_FAST_TCK_SPEED);
-				speed = XDS110_MAX_FAST_TCK_SPEED;
+					speed_khz, XDS110_MAX_FAST_TCK_SPEED);
+				speed_khz = XDS110_MAX_FAST_TCK_SPEED;
 			}
 			delay_count = 0;
-		} else if (speed >= 12000 && xds110.firmware >=
+		} else if (speed_khz >= 12000 && xds110.firmware >=
 			FAST_TCK_PLUS_FIRMWARE_VERSION) {
 			delay_count = FAST_TCK_DELAY_12000_KHZ;
-		} else if (speed >= 10000 && xds110.firmware >=
+		} else if (speed_khz >= 10000 && xds110.firmware >=
 			FAST_TCK_PLUS_FIRMWARE_VERSION) {
 			delay_count = FAST_TCK_DELAY_10000_KHZ;
-		} else if (speed >= 8500) {
+		} else if (speed_khz >= 8500) {
 			delay_count = FAST_TCK_DELAY_8500_KHZ;
-		} else if (speed >= 5500) {
+		} else if (speed_khz >= 5500) {
 			delay_count = FAST_TCK_DELAY_5500_KHZ;
 		} else {
 			/* Calculate the delay count to set the frequency */
@@ -1962,8 +1898,8 @@ static int xds110_speed(int speed)
 			const double m = 17100000.0; /* slope */
 			const double b = -1.02;      /* y-intercept */
 
-			freq_to_use = speed * 1000; /* Hz */
-			double period = 1.0/freq_to_use;
+			freq_to_use = speed_khz * 1000; /* Hz */
+			double period = 1.0 / freq_to_use;
 			double delay = m * period + b;
 
 			if (delay < 1.0)
@@ -1978,22 +1914,10 @@ static int xds110_speed(int speed)
 
 	if (success) {
 		xds110.delay_count = delay_count;
-		xds110.speed = speed;
+		xds110.speed = speed_khz;
 	}
 
 	return (success) ? ERROR_OK : ERROR_FAIL;
-}
-
-static int xds110_speed_div(int speed, int *khz)
-{
-	*khz = speed;
-	return ERROR_OK;
-}
-
-static int xds110_khz(int khz, int *jtag_speed)
-{
-	*jtag_speed = khz;
-	return ERROR_OK;
 }
 
 COMMAND_HANDLER(xds110_handle_info_command)
@@ -2074,9 +1998,7 @@ struct adapter_driver xds110_adapter_driver = {
 	.init = xds110_init,
 	.quit = xds110_quit,
 	.reset = xds110_reset,
-	.speed = xds110_speed,
-	.khz = xds110_khz,
-	.speed_div = xds110_speed_div,
+	.set_speed = xds110_set_speed,
 
 	.jtag_ops = &xds110_interface,
 	.swd_ops = &xds110_swd_driver,

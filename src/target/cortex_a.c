@@ -68,6 +68,12 @@ static int cortex_a_set_hybrid_breakpoint(struct target *target,
 	struct breakpoint *breakpoint);
 static int cortex_a_unset_breakpoint(struct target *target,
 	struct breakpoint *breakpoint);
+static int cortex_a_set_watchpoint(struct target *target,
+	struct watchpoint *watchpoint);
+static int cortex_a_unset_watchpoint(struct target *target,
+	struct watchpoint *watchpoint);
+static int cortex_a_step(struct target *target, bool current,
+	target_addr_t address, bool handle_breakpoints);
 static int cortex_a_wait_dscr_bits(struct target *target, uint32_t mask,
 	uint32_t value, uint32_t *dscr);
 static int cortex_a_mmu(struct target *target, bool *enabled);
@@ -86,6 +92,78 @@ static unsigned int ilog2(unsigned int x)
 		x /= 2;
 		}
 	return y;
+}
+
+/*
+ * If we halted last time due to a bkpt instruction, then we have to manually
+ * step over it, otherwise the core will break again
+ */
+static int cortex_a_maybe_skip_bkpt_inst(struct target *target,
+		bool *inst_found)
+{
+	struct armv7a_common *armv7a = target_to_armv7a(target);
+	struct arm *arm = &armv7a->arm;
+	bool result = false;
+
+	if (target->debug_reason != DBG_REASON_BREAKPOINT)
+		goto out;
+
+	uint32_t pc = buf_get_u32(arm->pc->value, 0, 32);
+
+	switch (arm->core_state) {
+	case ARM_STATE_ARM:
+		{
+			uint32_t bkpt = ARMV5_BKPT(0);
+			uint32_t mask = ~(ARMV5_BKPT(0) ^ ARMV5_BKPT(0xffff));
+			uint32_t opcode;
+
+			int retval = target_read_u32(target, pc, &opcode);
+			if (retval != ERROR_OK)
+				return retval;
+
+			pc += 4;
+			if ((opcode & mask) == bkpt)
+				result = true;
+		}
+		break;
+
+	case ARM_STATE_THUMB:
+	case ARM_STATE_THUMB_EE:
+		{
+			uint16_t bkpt = (uint16_t)ARMV5_T_BKPT(0);
+			uint16_t mask = (uint16_t)~(ARMV5_T_BKPT(0) ^ ARMV5_T_BKPT(0xff));
+			uint16_t opcode;
+
+			// Drop PC bit 0, always set in Thumb state
+			int retval = target_read_u16(target, pc & ~0x1U, &opcode);
+			if (retval != ERROR_OK)
+				return retval;
+
+			pc += 2;
+			if ((opcode & mask) == bkpt)
+				result = true;
+		}
+		break;
+
+	default:
+		LOG_TARGET_ERROR(target, "Unsupported core state \"%s\"",
+				arm_core_state_string(arm));
+		return ERROR_FAIL;
+	}
+
+	if (result) {
+		// New PC to skip bkpt instruction
+		buf_set_u32(arm->pc->value, 0, 32, pc);
+		arm->pc->dirty = true;
+		arm->pc->valid = true;
+		LOG_TARGET_DEBUG(target, "Skipping over BKPT instruction");
+	}
+
+out:
+	if (inst_found)
+		*inst_found = result;
+
+	return ERROR_OK;
 }
 
 /*  restore cp15_control_reg at resume */
@@ -118,7 +196,10 @@ static int cortex_a_prep_memaccess(struct target *target, bool phys_access)
 	bool mmu_enabled = false;
 
 	if (!phys_access) {
-		arm_dpm_modeswitch(&armv7a->dpm, ARM_MODE_SVC);
+		// Switch to ARM_MODE_SVC only if we are in ARM_MODE_USR
+		if (armv7a->arm.core_mode == ARM_MODE_USR)
+			arm_dpm_modeswitch(&armv7a->dpm, ARM_MODE_SVC);
+
 		cortex_a_mmu(target, &mmu_enabled);
 		if (mmu_enabled)
 			cortex_a_mmu_modify(target, true);
@@ -153,7 +234,9 @@ static int cortex_a_post_memaccess(struct target *target, bool phys_access)
 					0, 0, 3, 0,
 					cortex_a->cp15_dacr_reg);
 		}
-		arm_dpm_modeswitch(&armv7a->dpm, ARM_MODE_ANY);
+		// Switch back if we were in ARM_MODE_USR
+		if (armv7a->arm.core_mode == ARM_MODE_USR)
+			arm_dpm_modeswitch(&armv7a->dpm, ARM_MODE_ANY);
 	} else {
 		bool mmu_enabled = false;
 		cortex_a_mmu(target, &mmu_enabled);
@@ -216,7 +299,7 @@ static int cortex_a_init_debug_access(struct target *target)
 	/* lock memory-mapped access to debug registers to prevent
 	 * software interference */
 	retval = mem_ap_write_u32(armv7a->debug_ap,
-			armv7a->debug_base + CPUDBG_LOCKACCESS, 0);
+			armv7a->debug_base + ARM_CS_LAR, 0);
 	if (retval != ERROR_OK)
 		return retval;
 
@@ -452,12 +535,8 @@ static int cortex_a_instr_write_data_r0(struct arm_dpm *dpm,
 		return retval;
 
 	/* then the opcode, taking data from R0 */
-	retval = cortex_a_exec_opcode(
-			a->armv7a_common.arm.target,
-			opcode,
-			&dscr);
-
-	return retval;
+	return cortex_a_exec_opcode(a->armv7a_common.arm.target, opcode,
+				&dscr);
 }
 
 static int cortex_a_instr_write_data_r0_r1(struct arm_dpm *dpm,
@@ -476,10 +555,8 @@ static int cortex_a_instr_write_data_r0_r1(struct arm_dpm *dpm,
 		return retval;
 
 	/* then the opcode, taking data from R0, R1 */
-	retval = cortex_a_exec_opcode(a->armv7a_common.arm.target,
-			opcode,
-			&dscr);
-	return retval;
+	return cortex_a_exec_opcode(a->armv7a_common.arm.target, opcode,
+				&dscr);
 }
 
 static int cortex_a_instr_cpsr_sync(struct arm_dpm *dpm)
@@ -603,9 +680,7 @@ static int cortex_a_bpwp_enable(struct arm_dpm *dpm, unsigned int index_t,
 			vr, addr);
 	if (retval != ERROR_OK)
 		return retval;
-	retval = mem_ap_write_atomic_u32(a->armv7a_common.debug_ap,
-			cr, control);
-	return retval;
+	return mem_ap_write_atomic_u32(a->armv7a_common.debug_ap, cr, control);
 }
 
 static int cortex_a_bpwp_disable(struct arm_dpm *dpm, unsigned int index_t)
@@ -672,18 +747,22 @@ static struct target *get_cortex_a(struct target *target, int32_t coreid)
 	}
 	return target;
 }
+
 static int cortex_a_halt(struct target *target);
 
 static int cortex_a_halt_smp(struct target *target)
 {
-	int retval = 0;
+	int retval = ERROR_OK;
 	struct target_list *head;
 
 	foreach_smp_target(head, target->smp_targets) {
 		struct target *curr = head->target;
 		if ((curr != target) && (curr->state != TARGET_HALTED)
-			&& target_was_examined(curr))
-			retval += cortex_a_halt(curr);
+				&& target_was_examined(curr)) {
+			int retval1 = cortex_a_halt(curr);
+			if (retval == ERROR_OK)
+				retval = retval1;	// save the first error and continue loop
+		}
 	}
 	return retval;
 }
@@ -693,12 +772,12 @@ static int update_halt_gdb(struct target *target)
 	struct target *gdb_target = NULL;
 	struct target_list *head;
 	struct target *curr;
-	int retval = 0;
+	int retval = ERROR_OK;
 
 	if (target->gdb_service && target->gdb_service->core[0] == -1) {
 		target->gdb_service->target = target;
 		target->gdb_service->core[0] = target->coreid;
-		retval += cortex_a_halt_smp(target);
+		retval = cortex_a_halt_smp(target);
 	}
 
 	if (target->gdb_service)
@@ -719,9 +798,9 @@ static int update_halt_gdb(struct target *target)
 			continue;
 
 		/* avoid recursion in cortex_a_poll() */
-		curr->smp = 0;
+		curr->smp = false;
 		cortex_a_poll(curr);
-		curr->smp = 1;
+		curr->smp = true;
 	}
 
 	/* after all targets were updated, poll the gdb serving target */
@@ -820,12 +899,26 @@ static int cortex_a_halt(struct target *target)
 }
 
 static int cortex_a_internal_restore(struct target *target, bool current,
-	target_addr_t *address, bool handle_breakpoints, bool debug_execution)
+	target_addr_t address, bool handle_breakpoints, bool debug_execution)
 {
+	struct cortex_a_common *cortex_a = target_to_cortex_a(target);
 	struct armv7a_common *armv7a = target_to_armv7a(target);
 	struct arm *arm = &armv7a->arm;
 	int retval;
 	uint32_t resume_pc;
+
+	/*
+	 * if halted on precise watchpoint, run a single step to skip the current
+	 * instruction, then continue
+	 */
+	if (current && target->debug_reason == DBG_REASON_WATCHPOINT &&
+			DSCR_ENTRY(cortex_a->cpudbg_dscr) == DSCR_ENTRY_PRECISE_WATCHPT) {
+		retval = cortex_a_step(target, true, 0, handle_breakpoints);
+		if (retval != ERROR_OK)
+			return retval;
+
+		LOG_INFO("Now PC is 0x%08" PRIx32, buf_get_u32(arm->pc->value, 0, 32));
+	}
 
 	if (!debug_execution)
 		target_free_all_working_areas(target);
@@ -852,11 +945,10 @@ static int cortex_a_internal_restore(struct target *target, bool current,
 #endif
 
 	/* current = true: continue on current pc, otherwise continue at <address> */
-	resume_pc = buf_get_u32(arm->pc->value, 0, 32);
-	if (!current)
-		resume_pc = *address;
+	if (current)
+		resume_pc = buf_get_u32(arm->pc->value, 0, 32);
 	else
-		*address = resume_pc;
+		resume_pc = address;
 
 	/* Make sure that the Armv7 gdb thumb fixups does not
 	 * kill the return address
@@ -873,16 +965,22 @@ static int cortex_a_internal_restore(struct target *target, bool current,
 		resume_pc |= 0x1;
 		break;
 	case ARM_STATE_JAZELLE:
-		LOG_TARGET_ERROR(target, "How do I resume into Jazelle state??");
-		return ERROR_FAIL;
-	case ARM_STATE_AARCH64:
-		LOG_TARGET_ERROR(target, "Shouldn't be in AARCH64 state");
+	default:
+		LOG_TARGET_ERROR(target, "Unsupported core state \"%s\"",
+				arm_core_state_string(arm));
 		return ERROR_FAIL;
 	}
 	LOG_TARGET_DEBUG(target, "resume pc = 0x%08" PRIx32, resume_pc);
 	buf_set_u32(arm->pc->value, 0, 32, resume_pc);
 	arm->pc->dirty = true;
 	arm->pc->valid = true;
+
+	if (!debug_execution &&
+			!breakpoint_find(target, buf_get_u32(arm->pc->value, 0, 32))) {
+		retval = cortex_a_maybe_skip_bkpt_inst(target, NULL);
+		if (retval != ERROR_OK)
+			return retval;
+	}
 
 	/* restore dpm_mode at system halt */
 	arm_dpm_modeswitch(&armv7a->dpm, ARM_MODE_ANY);
@@ -971,13 +1069,12 @@ static int cortex_a_restore_smp(struct target *target, bool handle_breakpoints)
 {
 	int retval = ERROR_OK;
 	struct target_list *head;
-	target_addr_t address;
 
 	foreach_smp_target(head, target->smp_targets) {
 		struct target *curr = head->target;
 		if ((curr != target) && (curr->state != TARGET_RUNNING)
 				&& target_was_examined(curr) && !curr->frozen) {			/*  resume current address , not in step mode */
-			int retval2 = cortex_a_internal_restore(curr, true, &address,
+			int retval2 = cortex_a_internal_restore(curr, true, 0,
 					handle_breakpoints, false);
 
 			if (retval2 == ERROR_OK)
@@ -1006,7 +1103,12 @@ static int cortex_a_resume(struct target *target, bool current,
 		target_call_event_callbacks(target, TARGET_EVENT_RESUMED);
 		return 0;
 	}
-	cortex_a_internal_restore(target, current, &address, handle_breakpoints,
+
+	struct armv7a_common *armv7a = target_to_armv7a(target);
+	struct arm *arm = &armv7a->arm;
+	target_addr_t resume_pc = current ? buf_get_u32(arm->pc->value, 0, 32) : address;
+
+	cortex_a_internal_restore(target, current, address, handle_breakpoints,
 		debug_execution);
 	if (target->smp) {
 		target->gdb_service->core[0] = -1;
@@ -1019,11 +1121,11 @@ static int cortex_a_resume(struct target *target, bool current,
 	if (!debug_execution) {
 		target->state = TARGET_RUNNING;
 		target_call_event_callbacks(target, TARGET_EVENT_RESUMED);
-		LOG_TARGET_DEBUG(target, "target resumed at " TARGET_ADDR_FMT, address);
+		LOG_TARGET_DEBUG(target, "target resumed at " TARGET_ADDR_FMT, resume_pc);
 	} else {
 		target->state = TARGET_DEBUG_RUNNING;
 		target_call_event_callbacks(target, TARGET_EVENT_DEBUG_RESUMED);
-		LOG_TARGET_DEBUG(target, "target debug resumed at " TARGET_ADDR_FMT, address);
+		LOG_TARGET_DEBUG(target, "target debug resumed at " TARGET_ADDR_FMT, resume_pc);
 	}
 
 	return ERROR_OK;
@@ -1184,9 +1286,8 @@ static int cortex_a_set_dscr_bits(struct target *target,
 	dscr |= value & bit_mask;
 
 	/* write new DSCR */
-	retval = mem_ap_write_atomic_u32(armv7a->debug_ap,
-			armv7a->debug_base + CPUDBG_DSCR, dscr);
-	return retval;
+	return mem_ap_write_atomic_u32(armv7a->debug_ap,
+				armv7a->debug_base + CPUDBG_DSCR, dscr);
 }
 
 /*
@@ -1221,7 +1322,6 @@ static int cortex_a_step(struct target *target, bool current, target_addr_t addr
 	struct breakpoint *breakpoint = NULL;
 	struct breakpoint stepbreakpoint;
 	struct reg *r;
-	int retval;
 
 	if (target->state != TARGET_HALTED) {
 		LOG_TARGET_ERROR(target, "not halted");
@@ -1246,10 +1346,59 @@ static int cortex_a_step(struct target *target, bool current, target_addr_t addr
 			cortex_a_unset_breakpoint(target, breakpoint);
 	}
 
+	bool bkpt_inst_found = false;
+	int retval = cortex_a_maybe_skip_bkpt_inst(target, &bkpt_inst_found);
+	if (retval != ERROR_OK)
+		return retval;
+
+	if (bkpt_inst_found) {
+		/*
+		 * FW includes a breakpoint instruction at current PC.
+		 * Update the PC for a dummy single step!
+		 */
+		target->debug_reason = DBG_REASON_SINGLESTEP;
+		target_call_event_callbacks(target, TARGET_EVENT_RESUMED);
+
+		if (breakpoint)
+			cortex_a_set_breakpoint(target, breakpoint, 0);
+
+		target->debug_reason = DBG_REASON_BREAKPOINT;
+		target_call_event_callbacks(target, TARGET_EVENT_HALTED);
+
+		return ERROR_OK;
+	}
+
+	/*
+	 * if halted on precise watchpoint, we need to disable it otherwise
+	 * it will be hit again. If cannot detect the specific watchpoint,
+	 * then disable all
+	 */
+	bool all_wp_disabled = false;
+	struct watchpoint *hit_watchpoint = NULL;
+	if (current && target->debug_reason == DBG_REASON_WATCHPOINT &&
+			DSCR_ENTRY(cortex_a->cpudbg_dscr) == DSCR_ENTRY_PRECISE_WATCHPT) {
+		retval = target_hit_watchpoint(target, &hit_watchpoint);
+		if (retval == ERROR_OK) {
+			// wp detected, in hit_watchpoint
+			retval = cortex_a_unset_watchpoint(target, hit_watchpoint);
+			if (retval != ERROR_OK)
+				return retval;
+		} else {
+			// cannot detect wp, unset all
+			for (struct watchpoint *wp = target->watchpoints; wp; wp = wp->next) {
+				retval = cortex_a_unset_watchpoint(target, wp);
+				if (retval != ERROR_OK)
+					return retval;
+			}
+			all_wp_disabled = true;
+		}
+	}
+
 	/* Setup single step breakpoint */
 	stepbreakpoint.address = address;
 	stepbreakpoint.asid = 0;
-	stepbreakpoint.length = (arm->core_state == ARM_STATE_THUMB)
+	stepbreakpoint.length = (arm->core_state == ARM_STATE_THUMB ||
+							 arm->core_state == ARM_STATE_THUMB_EE)
 		? 2 : 4;
 	stepbreakpoint.type = BKPT_HARD;
 	stepbreakpoint.is_set = false;
@@ -1313,6 +1462,13 @@ static int cortex_a_step(struct target *target, bool current, target_addr_t addr
 
 
 	target->debug_reason = DBG_REASON_BREAKPOINT;
+
+	if (hit_watchpoint)
+		cortex_a_set_watchpoint(target, hit_watchpoint);
+
+	if (all_wp_disabled)
+		for (struct watchpoint *wp = target->watchpoints; wp; wp = wp->next)
+			cortex_a_set_watchpoint(target, wp);
 
 	if (breakpoint)
 		cortex_a_set_breakpoint(target, breakpoint, 0);
@@ -3016,7 +3172,7 @@ static int cortex_a_examine_first(struct target *target)
 		return retval;
 	}
 
-	armv7a->debug_ap->memaccess_tck = 80;
+	dap_set_default_memaccess_tck(armv7a->debug_ap, 80);
 
 	if (!target->dbgbase_set) {
 		LOG_TARGET_DEBUG(target, "dbgbase is not set, trying to detect using the ROM table");
@@ -3562,6 +3718,8 @@ struct target_type cortexa_target = {
 	.write_phys_memory = cortex_a_write_phys_memory,
 	.mmu = cortex_a_mmu,
 	.virt2phys = cortex_a_virt2phys,
+
+	.insn_set = armv4_5_insn_set,
 };
 
 static const struct command_registration cortex_r4_exec_command_handlers[] = {
@@ -3634,4 +3792,6 @@ struct target_type cortexr4_target = {
 	.init_target = cortex_a_init_target,
 	.examine = cortex_a_examine,
 	.deinit_target = cortex_a_deinit_target,
+
+	.insn_set = armv4_5_insn_set,
 };

@@ -35,7 +35,7 @@
  */
 static int bitbang_stableclocks(unsigned int num_cycles);
 
-static void bitbang_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk);
+static int bitbang_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk);
 
 const struct bitbang_interface *bitbang_interface;
 
@@ -57,9 +57,14 @@ const struct bitbang_interface *bitbang_interface;
  * "reset halt" will fail to halt.
  *
  */
-#define CLOCK_IDLE() 0
+#define CLOCK_IDLE 0
 
 /* The bitbang driver leaves the TCK 0 when in idle */
+static int bitbang_set_clock_to_idle(void)
+{
+	return bitbang_interface->write(CLOCK_IDLE, 1, 0);
+}
+
 static void bitbang_end_state(enum tap_state state)
 {
 	assert(tap_is_state_stable(state));
@@ -79,8 +84,6 @@ static int bitbang_state_move(int skip)
 		if (bitbang_interface->write(1, tms, 0) != ERROR_OK)
 			return ERROR_FAIL;
 	}
-	if (bitbang_interface->write(CLOCK_IDLE(), tms, 0) != ERROR_OK)
-		return ERROR_FAIL;
 
 	tap_set_state(tap_get_end_state());
 	return ERROR_OK;
@@ -105,8 +108,6 @@ static int bitbang_execute_tms(struct jtag_command *cmd)
 		if (bitbang_interface->write(1, tms, 0) != ERROR_OK)
 			return ERROR_FAIL;
 	}
-	if (bitbang_interface->write(CLOCK_IDLE(), tms, 0) != ERROR_OK)
-		return ERROR_FAIL;
 
 	return ERROR_OK;
 }
@@ -140,9 +141,6 @@ static int bitbang_path_move(struct pathmove_command *cmd)
 		num_states--;
 	}
 
-	if (bitbang_interface->write(CLOCK_IDLE(), tms, 0) != ERROR_OK)
-		return ERROR_FAIL;
-
 	tap_set_end_state(tap_get_state());
 	return ERROR_OK;
 }
@@ -165,8 +163,6 @@ static int bitbang_runtest(unsigned int num_cycles)
 		if (bitbang_interface->write(1, 0, 0) != ERROR_OK)
 			return ERROR_FAIL;
 	}
-	if (bitbang_interface->write(CLOCK_IDLE(), 0, 0) != ERROR_OK)
-		return ERROR_FAIL;
 
 	/* finish in end_state */
 	bitbang_end_state(saved_end_state);
@@ -355,16 +351,25 @@ int bitbang_execute_queue(struct jtag_command *cmd_queue)
 				tap_state_name(cmd->cmd.scan->end_state));
 			type = jtag_scan_type(cmd->cmd.scan);
 			if (bitbang_scan(cmd->cmd.scan->ir_scan, type, buffer,
-						scan_size) != ERROR_OK)
+						scan_size) != ERROR_OK) {
+				free(buffer);
 				return ERROR_FAIL;
+			}
 			if (jtag_read_buffer(buffer, cmd->cmd.scan) != ERROR_OK)
 				retval = ERROR_JTAG_QUEUE_FAILED;
 			free(buffer);
 			break;
 		case JTAG_SLEEP:
 			LOG_DEBUG_IO("sleep %" PRIu32, cmd->cmd.sleep->us);
-			if (bitbang_interface->flush && (bitbang_interface->flush() != ERROR_OK))
-				return ERROR_FAIL;
+
+			retval = bitbang_set_clock_to_idle();
+
+			if (bitbang_interface->flush) {
+				int retval2 = bitbang_interface->flush();
+				if (retval == ERROR_OK)
+					retval = retval2;
+			}
+
 			bitbang_sleep(cmd->cmd.sleep->us);
 			break;
 		case JTAG_TMS:
@@ -374,17 +379,29 @@ int bitbang_execute_queue(struct jtag_command *cmd_queue)
 			LOG_ERROR("BUG: unknown JTAG command type encountered");
 			exit(-1);
 		}
+
+		if (retval != ERROR_OK)
+			break;
+
 		cmd = cmd->next;
 	}
+
+	int retval2 = bitbang_set_clock_to_idle();
+	if (retval == ERROR_OK)
+		retval = retval2;
+
 	if (bitbang_interface->blink) {
 		if (bitbang_interface->blink(false) != ERROR_OK)
 			return ERROR_FAIL;
 	}
 
+	if (bitbang_interface->flush) {
+		retval2 = bitbang_interface->flush();
+		if (retval == ERROR_OK)
+			retval = retval2;
+	}
 	return retval;
 }
-
-static int queued_retval;
 
 static int bitbang_swd_init(void)
 {
@@ -455,7 +472,7 @@ static int bitbang_swd_switch_seq(enum swd_special_seq seq)
 		break;
 	default:
 		LOG_ERROR("Sequence %d not supported", seq);
-		return ERROR_FAIL;
+		return ERROR_NOT_IMPLEMENTED;
 	}
 
 	return ERROR_OK;
@@ -467,14 +484,9 @@ static void swd_clear_sticky_errors(void)
 		STKCMPCLR | STKERRCLR | WDERRCLR | ORUNERRCLR, 0);
 }
 
-static void bitbang_swd_read_reg(uint8_t cmd, uint32_t *value, uint32_t ap_delay_clk)
+static int bitbang_swd_read_reg(uint8_t cmd, uint32_t *value, uint32_t ap_delay_clk)
 {
 	assert(cmd & SWD_CMD_RNW);
-
-	if (queued_retval != ERROR_OK) {
-		LOG_DEBUG("Skip bitbang_swd_read_reg because queued_retval=%d", queued_retval);
-		return;
-	}
 
 	int64_t timeout = timeval_ms() + SWD_WAIT_TIMEOUT;
 	for (unsigned int retry = 0;; retry++) {
@@ -509,32 +521,24 @@ static void bitbang_swd_read_reg(uint8_t cmd, uint32_t *value, uint32_t ap_delay
 		if (retry > 1)
 			LOG_DEBUG("SWD WAIT: retried %u times", retry);
 
-		if (ack != SWD_ACK_OK) {
-			queued_retval = swd_ack_to_error_code(ack);
-			return;
-		}
+		if (ack != SWD_ACK_OK)
+			return swd_ack_to_error_code(ack);
 
 		if (parity != parity_u32(data)) {
 			LOG_ERROR("Wrong parity detected");
-			queued_retval = ERROR_FAIL;
-			return;
+			return ERROR_SWD_FAIL;
 		}
 		if (value)
 			*value = data;
 		if (cmd & SWD_CMD_APNDP)
 			bitbang_swd_exchange(true, NULL, 0, ap_delay_clk);
-		return;
+		return ERROR_OK;
 	}
 }
 
-static void bitbang_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk)
+static int bitbang_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay_clk)
 {
 	assert(!(cmd & SWD_CMD_RNW));
-
-	if (queued_retval != ERROR_OK) {
-		LOG_DEBUG("Skip bitbang_swd_write_reg because queued_retval=%d", queued_retval);
-		return;
-	}
 
 	int64_t timeout = timeval_ms() + SWD_WAIT_TIMEOUT;
 
@@ -588,14 +592,12 @@ static void bitbang_swd_write_reg(uint8_t cmd, uint32_t value, uint32_t ap_delay
 		if (retry > 1)
 			LOG_DEBUG("SWD WAIT: retried %u times", retry);
 
-		if (check_ack && ack != SWD_ACK_OK) {
-			queued_retval = swd_ack_to_error_code(ack);
-			return;
-		}
+		if (check_ack && ack != SWD_ACK_OK)
+			return swd_ack_to_error_code(ack);
 
 		if (cmd & SWD_CMD_APNDP)
 			bitbang_swd_exchange(true, NULL, 0, ap_delay_clk);
-		return;
+		return ERROR_OK;
 	}
 }
 
@@ -605,10 +607,7 @@ static int bitbang_swd_run_queue(void)
 	 * ensure that data is clocked through the AP. */
 	bitbang_swd_exchange(true, NULL, 0, 8);
 
-	int retval = queued_retval;
-	queued_retval = ERROR_OK;
-	LOG_DEBUG_IO("SWD queue return value: %02x", retval);
-	return retval;
+	return ERROR_OK;
 }
 
 const struct swd_driver bitbang_swd = {

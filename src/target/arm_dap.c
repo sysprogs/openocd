@@ -27,6 +27,7 @@ struct arm_dap_object {
 	struct adiv5_dap dap;
 	char *name;
 	const struct swd_driver *swd;
+	bool initialized;
 };
 
 static void dap_instance_init(struct adiv5_dap *dap)
@@ -38,6 +39,7 @@ static void dap_instance_init(struct adiv5_dap *dap)
 		dap->ap[i].ap_num = DP_APSEL_INVALID;
 		/* memaccess_tck max is 255 */
 		dap->ap[i].memaccess_tck = 255;
+		dap->ap[i].memaccess_tck_configured = false;
 		/* Number of bits for tar autoincrement, impl. dep. at least 10 */
 		dap->ap[i].tar_autoincr_block = (1<<10);
 		/* default CSW value */
@@ -97,6 +99,8 @@ static int dap_init_all(void)
 	list_for_each_entry(obj, &all_dap, lh) {
 		struct adiv5_dap *dap = &obj->dap;
 
+		obj->initialized = false;
+
 		/* with hla, dap is just a dummy */
 		if (transport_is_hla())
 			continue;
@@ -151,6 +155,8 @@ static int dap_init_all(void)
 			}
 			dap->asize = dpidr1 & DP_DPIDR1_ASIZE_MASK;
 		}
+
+		obj->initialized = true;
 	}
 
 	return ERROR_OK;
@@ -160,6 +166,23 @@ int dap_cleanup_all(void)
 {
 	struct arm_dap_object *obj, *tmp;
 	struct adiv5_dap *dap;
+
+	/*
+	 * Power down before any quit(): on SWD the first quit() switches the
+	 * whole bus away from SWD, so the other DAPs of a multidrop bus could
+	 * not be accessed any more.
+	 * Skip a DAP that never connected or lost the connection: an access
+	 * would try to (re)connect and power it up again.
+	 */
+	list_for_each_entry(obj, &all_dap, lh) {
+		dap = &obj->dap;
+		if (!dap->power_down_on_exit || !obj->initialized || dap->do_reconnect)
+			continue;
+
+		if (dap_dp_power_down(dap) != ERROR_OK)
+			LOG_WARNING("%s: failed to power down the debug domain",
+				adiv5_dap_name(dap));
+	}
 
 	list_for_each_entry_safe(obj, tmp, &all_dap, lh) {
 		dap = &obj->dap;
@@ -179,7 +202,9 @@ int dap_cleanup_all(void)
 
 enum dap_cfg_param {
 	CFG_CHAIN_POSITION,
+	CFG_TAP,
 	CFG_IGNORE_SYSPWRUPACK,
+	CFG_POWER_DOWN_ON_EXIT,
 	CFG_DP_ID,
 	CFG_INSTANCE_ID,
 	CFG_ADIV6,
@@ -188,7 +213,9 @@ enum dap_cfg_param {
 
 static const struct jim_nvp nvp_config_opts[] = {
 	{ .name = "-chain-position",     .value = CFG_CHAIN_POSITION },
+	{ .name = "-tap",                .value = CFG_TAP },
 	{ .name = "-ignore-syspwrupack", .value = CFG_IGNORE_SYSPWRUPACK },
+	{ .name = "-power-down-on-exit", .value = CFG_POWER_DOWN_ON_EXIT },
 	{ .name = "-dp-id",              .value = CFG_DP_ID },
 	{ .name = "-instance-id",        .value = CFG_INSTANCE_ID },
 	{ .name = "-adiv6",              .value = CFG_ADIV6 },
@@ -196,12 +223,13 @@ static const struct jim_nvp nvp_config_opts[] = {
 	{ .name = NULL, .value = -1 }
 };
 
-static int dap_configure(struct jim_getopt_info *goi, struct arm_dap_object *dap)
+static int dap_configure(struct jim_getopt_info *goi, struct arm_dap_object *dap,
+		bool create)
 {
 	struct jim_nvp *n;
 	int e;
 
-	/* parse config ... */
+	/* parse config or cget options ... */
 	while (goi->argc > 0) {
 		Jim_SetEmptyResult(goi->interp);
 
@@ -210,8 +238,29 @@ static int dap_configure(struct jim_getopt_info *goi, struct arm_dap_object *dap
 			jim_getopt_nvp_unknown(goi, nvp_config_opts, 0);
 			return e;
 		}
+
+		/* dap_check_config() validates the TAP, protocol and multidrop
+		 * selection only when the DAP is created */
+		if (goi->is_configure && !create
+				&& n->value != CFG_IGNORE_SYSPWRUPACK
+				&& n->value != CFG_POWER_DOWN_ON_EXIT) {
+			Jim_SetResultFormatted(goi->interp,
+					"not settable after creation: %s", n->name);
+			return JIM_ERR;
+		}
+
 		switch (n->value) {
-		case CFG_CHAIN_POSITION: {
+		case CFG_CHAIN_POSITION:
+			LOG_WARNING("[%s] DEPRECATED! '-chain-position' will be removed in the future, use '-tap' instead",
+				dap->name);
+			/* fallthrough */
+		case CFG_TAP: {
+			if (!goi->is_configure) {
+				Jim_SetResultString(goi->interp,
+						jtag_tap_name(dap->dap.tap), -1);
+				break;
+			}
+
 			Jim_Obj *o_t;
 			e = jim_getopt_obj(goi, &o_t);
 			if (e != JIM_OK)
@@ -220,7 +269,7 @@ static int dap_configure(struct jim_getopt_info *goi, struct arm_dap_object *dap
 			struct jtag_tap *tap;
 			tap = jtag_tap_by_jim_obj(goi->interp, o_t);
 			if (!tap) {
-				Jim_SetResultString(goi->interp, "-chain-position is invalid", -1);
+				Jim_SetResultString(goi->interp, "-tap is invalid", -1);
 				return JIM_ERR;
 			}
 			dap->dap.tap = tap;
@@ -228,9 +277,30 @@ static int dap_configure(struct jim_getopt_info *goi, struct arm_dap_object *dap
 			break;
 		}
 		case CFG_IGNORE_SYSPWRUPACK:
-			dap->dap.ignore_syspwrupack = true;
+			if (goi->is_configure)
+				dap->dap.ignore_syspwrupack = true;
+			else
+				Jim_SetResultString(goi->interp,
+						dap->dap.ignore_syspwrupack ? "true" : "false", -1);
+			break;
+		case CFG_POWER_DOWN_ON_EXIT:
+			if (goi->is_configure)
+				dap->dap.power_down_on_exit = true;
+			else
+				Jim_SetResultString(goi->interp,
+						dap->dap.power_down_on_exit ? "true" : "false", -1);
 			break;
 		case CFG_DP_ID: {
+			if (!goi->is_configure) {
+				if (dap->dap.multidrop_dp_id_valid) {
+					char buf[16];
+					snprintf(buf, sizeof(buf), "0x%08" PRIx32,
+						dap->dap.multidrop_targetsel & DP_TARGETSEL_DPID_MASK);
+					Jim_SetResultString(goi->interp, buf, -1);
+				}
+				break;
+			}
+
 			jim_wide w;
 			e = jim_getopt_wide(goi, &w);
 			if (e != JIM_OK) {
@@ -252,6 +322,14 @@ static int dap_configure(struct jim_getopt_info *goi, struct arm_dap_object *dap
 			break;
 		}
 		case CFG_INSTANCE_ID: {
+			if (!goi->is_configure) {
+				if (dap->dap.multidrop_instance_id_valid)
+					Jim_SetResult(goi->interp, Jim_NewIntObj(goi->interp,
+							(dap->dap.multidrop_targetsel & DP_TARGETSEL_INSTANCEID_MASK)
+							>> DP_TARGETSEL_INSTANCEID_SHIFT));
+				break;
+			}
+
 			jim_wide w;
 			e = jim_getopt_wide(goi, &w);
 			if (e != JIM_OK) {
@@ -273,13 +351,35 @@ static int dap_configure(struct jim_getopt_info *goi, struct arm_dap_object *dap
 			break;
 		}
 		case CFG_ADIV6:
+			if (!goi->is_configure) {
+				Jim_SetResultString(goi->interp,
+						dap->dap.adi_version == 6 ? "true" : "false", -1);
+				break;
+			}
+
+			/* ADIv6 deprecates the JTAG <-> SWD sequences on devices with
+			 * the dormant state and recommends the transition through it
+			 * (ADIv6 B5.2.1). Start with dormant; the connection still
+			 * alternates the sequences, so a DPv1 device connected with
+			 * an ADIv6 config is reported by the DPIDR check. */
+			dap->dap.switch_through_dormant = true;
 			dap->dap.adi_version = 6;
 			break;
 		case CFG_ADIV5:
-			dap->dap.adi_version = 5;
+			/* adi_version 0 means the ADIv5 default */
+			if (goi->is_configure)
+				dap->dap.adi_version = 5;
+			else
+				Jim_SetResultString(goi->interp,
+						dap->dap.adi_version != 6 ? "true" : "false", -1);
 			break;
 		default:
 			break;
+		}
+
+		if (!goi->is_configure && goi->argc > 0) {
+			Jim_SetResultString(goi->interp, "cget takes exactly one option", -1);
+			return JIM_ERR;
 		}
 	}
 
@@ -332,6 +432,51 @@ static int dap_check_config(struct adiv5_dap *dap)
 	return ERROR_OK;
 }
 
+COMMAND_HANDLER(handle_dap_configure)
+{
+	struct arm_dap_object *dap = CMD_DATA;
+
+	if (!CMD_ARGC)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	struct jim_getopt_info goi;
+	jim_getopt_setup(&goi, CMD_CTX->interp, CMD_ARGC, CMD_JIMTCL_ARGV);
+	goi.is_configure = !strcmp(CMD_NAME, "configure");
+
+	int e = dap_configure(&goi, dap, false);
+
+	int reslen;
+	const char *result = Jim_GetString(Jim_GetResult(CMD_CTX->interp), &reslen);
+	if (reslen > 0)
+		command_print(CMD, "%s", result);
+
+	if (e != JIM_OK)
+		return ERROR_FAIL;
+
+	return ERROR_OK;
+}
+
+static const struct command_registration dap_object_commands[] = {
+	{
+		.name = "configure",
+		.mode = COMMAND_ANY,
+		.handler = handle_dap_configure,
+		.help = "change the DAP options that are settable after creation",
+		.usage = "[-ignore-syspwrupack] [-power-down-on-exit]",
+	},
+	{
+		.name = "cget",
+		.mode = COMMAND_ANY,
+		.handler = handle_dap_configure,
+		.help = "return the value of a DAP option",
+		.usage = "option",
+	},
+	{
+		.chain = dap_instance_commands,
+	},
+	COMMAND_REGISTRATION_DONE
+};
+
 COMMAND_HANDLER(handle_dap_create)
 {
 	if (CMD_ARGC < 3)
@@ -364,7 +509,8 @@ COMMAND_HANDLER(handle_dap_create)
 
 	struct jim_getopt_info goi;
 	jim_getopt_setup(&goi, CMD_CTX->interp, CMD_ARGC - 1, CMD_JIMTCL_ARGV + 1);
-	int e = dap_configure(&goi, dap);
+	goi.is_configure = true;
+	int e = dap_configure(&goi, dap, true);
 	if (e != JIM_OK) {
 		int reslen;
 		const char *result = Jim_GetString(Jim_GetResult(CMD_CTX->interp), &reslen);
@@ -374,7 +520,7 @@ COMMAND_HANDLER(handle_dap_create)
 	}
 
 	if (!dap->dap.tap) {
-		command_print(CMD, "-chain-position required when creating DAP");
+		command_print(CMD, "-tap required when creating DAP");
 		goto err;
 	}
 
@@ -388,7 +534,7 @@ COMMAND_HANDLER(handle_dap_create)
 			.mode = COMMAND_ANY,
 			.help = "dap instance command group",
 			.usage = "",
-			.chain = dap_instance_commands,
+			.chain = dap_object_commands,
 		},
 		COMMAND_REGISTRATION_DONE
 	};
@@ -489,7 +635,7 @@ static const struct command_registration dap_subcommand_handlers[] = {
 		.name = "create",
 		.mode = COMMAND_ANY,
 		.handler = handle_dap_create,
-		.usage = "name '-chain-position' name",
+		.usage = "name '-tap' name",
 		.help = "Creates a new DAP instance",
 	},
 	{

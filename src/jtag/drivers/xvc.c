@@ -79,26 +79,12 @@ static unsigned int xvc_bits_to_bytes(unsigned int bits)
 	return DIV_ROUND_UP(bits, 8);
 }
 
-static int xvc_speed(int speed)
+static int xvc_set_speed(unsigned int speed_khz)
 {
 	// Converts TCK speed in kHz to ns.
-	xvc_tck = 1000000 / speed;
+	xvc_tck = DIV_ROUND_UP(1000000, speed_khz);
 	// Changes default speed to adapter speed
 	return xvc_set_tck();
-}
-
-static int xvc_speed_div(int speed, int *khz)
-{
-	*khz = speed;
-
-	return ERROR_OK;
-}
-
-static int xvc_khz(int khz, int *jtag_speed)
-{
-	*jtag_speed = khz;
-
-	return ERROR_OK;
 }
 
 static int read_frame(int sock_id, unsigned char *ptr, unsigned int size)
@@ -125,7 +111,7 @@ static int xvc_flush(void)
 	if (!xvc_used_bits) {
 		// Nothing to send, so we don't expect any bit back either.
 		last_used_bits = 0;
-		LOG_DEBUG("XVC flush: no bits to flush");
+		LOG_DEBUG_IO("XVC flush: no bits to flush");
 		return ERROR_OK;
 	}
 
@@ -149,8 +135,8 @@ static int xvc_flush(void)
 	memcpy(xvc_send_buf + cp_offset, xvc_tdi_buf, number_of_bytes);
 	cp_offset += number_of_bytes;
 	// Updates the number of bytes used.
-	LOG_DEBUG("XVC flush: cp_offset: %zu", cp_offset);
-	LOG_DEBUG("XVC flush: used_bits: %d", xvc_used_bits);
+	LOG_DEBUG_IO("XVC flush: cp_offset: %zu", cp_offset);
+	LOG_DEBUG_IO("XVC flush: used_bits: %d", xvc_used_bits);
 
 	int written = write_socket(xvc_fd, xvc_send_buf, cp_offset);
 	if (written != (int)cp_offset) {
@@ -740,8 +726,6 @@ struct adapter_driver xvc_adapter_driver = {
 	.init = xvc_init,
 	.quit = xvc_quit,
 	.reset = &xvc_reset,
-	.speed = &xvc_speed,
-	.khz = &xvc_khz,
-	.speed_div = &xvc_speed_div,
+	.set_speed = &xvc_set_speed,
 	.jtag_ops = &xvc_interface,
 };

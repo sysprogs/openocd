@@ -32,6 +32,7 @@
 #include "config.h"
 #endif
 
+#include <jtag/adapter.h>
 #include <jtag/interface.h>
 #include <jtag/commands.h>
 #include "libusb_helper.h"
@@ -74,10 +75,8 @@ enum openjtag_tap_state {
 #include "libftdi_helper.h"
 
 /* OpenJTAG vid/pid */
-static uint16_t openjtag_vid = 0x0403;
-static uint16_t openjtag_pid = 0x6001;
-
-static char *openjtag_device_desc;
+static const uint16_t openjtag_vids[] = {0x0403, 0};
+static const uint16_t openjtag_pids[] = {0x6001, 0};
 
 static struct ftdi_context ftdic;
 
@@ -335,10 +334,10 @@ static int openjtag_sendcommand(uint8_t cmd)
 	return openjtag_buf_write(&cmd, 1, &written);
 }
 
-static int openjtag_speed(int speed)
+static int openjtag_set_speed(unsigned int real_speed_khz)
 {
 	int clockcmd;
-	switch (speed) {
+	switch (real_speed_khz) {
 	case 48000:
 		clockcmd = 0x00;
 		break;
@@ -377,20 +376,32 @@ static int openjtag_init_standard(void)
 {
 	uint8_t latency_timer;
 
+	const char *usb_product_name = adapter_usb_get_product_name();
+
 	/* Open by device description */
-	if (!openjtag_device_desc) {
-		LOG_WARNING("no openjtag device description specified, "
+	if (!usb_product_name) {
+		LOG_WARNING("no openjtag USB product name specified, "
 				"using default 'Open JTAG Project'");
-		openjtag_device_desc = "Open JTAG Project";
+		usb_product_name = "Open JTAG Project";
 	}
 
 	if (ftdi_init(&ftdic) < 0)
 		return ERROR_JTAG_INIT_FAILED;
 
-	/* context, vendor id, product id, description, serial id */
-	if (ftdi_usb_open_desc(&ftdic, openjtag_vid, openjtag_pid, openjtag_device_desc, NULL) < 0) {
-		LOG_ERROR("unable to open ftdi device: %s", ftdic.error_str);
-		return ERROR_JTAG_INIT_FAILED;
+	const uint16_t *vids = openjtag_vids;
+	const uint16_t *pids = openjtag_pids;
+
+	if (adapter_usb_get_vids()[0] != 0) {
+		vids = adapter_usb_get_vids();
+		pids = adapter_usb_get_pids();
+	}
+
+	for (unsigned int i = 0; vids[i] != 0; i++) {
+		/* context, vendor id, product id, description, serial id */
+		if (ftdi_usb_open_desc(&ftdic, vids[i], pids[i], usb_product_name, NULL) < 0) {
+			LOG_ERROR("unable to open ftdi device: %s", ftdic.error_str);
+			return ERROR_JTAG_INIT_FAILED;
+		}
 	}
 
 	if (ftdi_usb_reset(&ftdic) < 0) {
@@ -479,7 +490,7 @@ static int openjtag_init(void)
 	if (ret != ERROR_OK)
 		return ret;
 
-	openjtag_speed(375); /* Start at slowest adapter speed */
+	openjtag_set_speed(375); /* Start at slowest adapter speed */
 	openjtag_sendcommand(0x75); /* MSB */
 
 	return ERROR_OK;
@@ -809,43 +820,26 @@ static int openjtag_execute_queue(struct jtag_command *cmd_queue)
 	return openjtag_execute_tap_queue();
 }
 
-static int openjtag_speed_div(int speed, int *khz)
-{
-	*khz = speed;
-
-	return ERROR_OK;
-}
-
-static int openjtag_khz(int khz, int *jtag_speed)
+static int openjtag_convert_speed(unsigned int khz, unsigned int *real_speed_khz)
 {
 
 	if (khz >= 48000)
-		*jtag_speed = 48000;
+		*real_speed_khz = 48000;
 	else if (khz >= 24000)
-		*jtag_speed = 24000;
+		*real_speed_khz = 24000;
 	else if (khz >= 12000)
-		*jtag_speed = 12000;
+		*real_speed_khz = 12000;
 	else if (khz >= 6000)
-		*jtag_speed = 6000;
+		*real_speed_khz = 6000;
 	else if (khz >= 3000)
-		*jtag_speed = 3000;
+		*real_speed_khz = 3000;
 	else if (khz >= 1500)
-		*jtag_speed = 1500;
+		*real_speed_khz = 1500;
 	else if (khz >= 750)
-		*jtag_speed = 750;
+		*real_speed_khz = 750;
 	else
-		*jtag_speed = 375;
+		*real_speed_khz = 375;
 
-	return ERROR_OK;
-}
-
-COMMAND_HANDLER(openjtag_handle_device_desc_command)
-{
-	if (CMD_ARGC == 1)
-		openjtag_device_desc = strdup(CMD_ARGV[0]);
-	else
-		LOG_ERROR("require exactly one argument to "
-				  "openjtag_device_desc <description>");
 	return ERROR_OK;
 }
 
@@ -868,38 +862,13 @@ COMMAND_HANDLER(openjtag_handle_variant_command)
 	return ERROR_OK;
 }
 
-COMMAND_HANDLER(openjtag_handle_vid_pid_command)
-{
-	if (CMD_ARGC != 2)
-		return ERROR_COMMAND_SYNTAX_ERROR;
-
-	COMMAND_PARSE_NUMBER(u16, CMD_ARGV[0], openjtag_vid);
-	COMMAND_PARSE_NUMBER(u16, CMD_ARGV[1], openjtag_pid);
-
-	return ERROR_OK;
-}
-
 static const struct command_registration openjtag_subcommand_handlers[] = {
-	{
-		.name = "device_desc",
-		.handler = openjtag_handle_device_desc_command,
-		.mode = COMMAND_CONFIG,
-		.help = "set the USB device description of the OpenJTAG",
-		.usage = "description-string",
-	},
 	{
 		.name = "variant",
 		.handler = openjtag_handle_variant_command,
 		.mode = COMMAND_CONFIG,
 		.help = "set the OpenJTAG variant",
 		.usage = "variant-string",
-	},
-	{
-		.name = "vid_pid",
-		.handler = openjtag_handle_vid_pid_command,
-		.mode = COMMAND_CONFIG,
-		.help = "USB VID and PID of the adapter",
-		.usage = "vid pid",
 	},
 	COMMAND_REGISTRATION_DONE
 };
@@ -927,9 +896,9 @@ struct adapter_driver openjtag_adapter_driver = {
 
 	.init = openjtag_init,
 	.quit = openjtag_quit,
-	.speed = openjtag_speed,
-	.khz = openjtag_khz,
-	.speed_div = openjtag_speed_div,
+	.convert_speed = openjtag_convert_speed,
+	.set_speed = openjtag_set_speed,
+	.get_real_speed = adapter_copy_real_speed,
 
 	.jtag_ops = &openjtag_interface,
 };

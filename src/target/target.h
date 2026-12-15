@@ -37,27 +37,29 @@ struct reg_param;
 struct target_list;
 struct gdb_fileio_info;
 
-/*
- * TARGET_UNKNOWN = 0: we don't know anything about the target yet
- * TARGET_RUNNING = 1: the target is executing or ready to execute user code
- * TARGET_HALTED  = 2: the target is not executing code, and ready to talk to the
- * debugger. on an xscale it means that the debug handler is executing
- * TARGET_RESET   = 3: the target is being held in reset (only a temporary state,
- * not sure how this is used with all the recent changes)
- * TARGET_DEBUG_RUNNING = 4: the target is running, but it is executing code on
- * behalf of the debugger (e.g. algorithm for flashing)
- * TARGET_UNAVAILABLE = 5: The target is unavailable for some reason. It might
- * be powered down, for instance.
+/**
+ * Target state.
  *
- * also see: target_state_name();
+ * Also see target_state_name().
  */
-
 enum target_state {
+	/** Target has not yet been identified or characterised in any way. */
 	TARGET_UNKNOWN = 0,
+	/** Target is executing or ready to execute user code. */
 	TARGET_RUNNING = 1,
+	/**
+	 * Target is not executing code, and ready to talk to the debugger.
+	 * On an XScale target it means that the debug handler is executing.
+	 */
 	TARGET_HALTED = 2,
+	/** Target is being held in reset. */
 	TARGET_RESET = 3,
+	/**
+	 * Target is running, but it is executing code on behalf of the
+	 * debugger (e.g. algorithm for flashing).
+	 */
 	TARGET_DEBUG_RUNNING = 4,
+	/** Target is unavailable for some reason. It might be powered down, for instance. */
 	TARGET_UNAVAILABLE = 5
 };
 
@@ -105,8 +107,8 @@ struct gdb_service {
 
 /* target back off timer */
 struct backoff_timer {
-	int times;
-	int count;
+	int64_t next_attempt;
+	unsigned int interval;
 };
 
 /* split target registers into multiple class */
@@ -188,13 +190,17 @@ struct target {
 	bool has_dap;						/* set to true if target has ADIv5 support */
 	bool dap_configured;				/* set to true if ADIv5 DAP is configured */
 	bool tap_configured;				/* set to true if JTAG tap has been configured
-										 * through -chain-position */
+										 * through -tap */
 
 	struct rtos *rtos;					/* Instance of Real Time Operating System support */
 	bool rtos_auto_detect;				/* A flag that indicates that the RTOS has been specified as "auto"
 										 * and must be detected when symbols are offered */
+	/* Track when next to poll(). If polling is failing, we don't want to
+	 * poll too quickly because we'll just overwhelm the user with error
+	 * messages. */
 	struct backoff_timer backoff;
-	unsigned int smp;					/* Unique non-zero number for each SMP group */
+	bool smp;							/* set to true if smp is enabled */
+	unsigned int smp_id;				/* Unique non-zero number for each SMP group */
     int frozen;                         /* frozen targets won't be auto-resumed when receiving a 'step' or 'continue' command from gdb*/
     int report_flash_progress;          /* If set to 1, FLASH writing operations will generate detailed progress messages */
 	struct list_head *smp_targets;		/* list all targets in this smp group/cluster
@@ -832,7 +838,8 @@ int target_profiling_default(struct target *target, uint32_t *samples, uint32_t
 
 extern bool get_target_reset_nag(void);
 
-#define TARGET_DEFAULT_POLLING_INTERVAL		100
+#define TARGET_DEFAULT_POLLING_INTERVAL 100u
+#define TARGET_MAX_POLLING_INTERVAL_MS 5000u
 
 const char *target_debug_reason_str(enum target_debug_reason reason);
 

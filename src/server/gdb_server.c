@@ -27,6 +27,7 @@
 #include "config.h"
 #endif
 
+#include <helper/tcl-common.h>
 #include <target/breakpoints.h>
 #include <target/target_request.h>
 #include <target/register.h>
@@ -220,7 +221,7 @@ static int check_pending(struct connection *connection,
 	}
 
 	FD_ZERO(&read_fds);
-	FD_SET(connection->fd, &read_fds);
+	OCD_FD_SET(connection->fd, &read_fds);
 
 	tv.tv_sec = timeout_s;
 	tv.tv_usec = 0;
@@ -233,7 +234,7 @@ static int check_pending(struct connection *connection,
 		else
 			return ERROR_OK;
 	}
-	*got_data = FD_ISSET(connection->fd, &read_fds) != 0;
+	*got_data = OCD_FD_ISSET(connection->fd, &read_fds) != 0;
 	return ERROR_OK;
 }
 
@@ -424,6 +425,19 @@ static void gdb_log_outgoing_packet(struct connection *connection, const char *p
 	else
 		LOG_TARGET_DEBUG(target, "{%d} sending packet: $%.*s#%2.2x",
 			gdb_connection->unique_index, packet_len, packet_buf, checksum);
+}
+
+static void gdb_log_outgoing_async_notif(struct connection *connection, const char *buf,
+	unsigned int len)
+{
+	if (!LOG_LEVEL_IS(LOG_LVL_DEBUG))
+		return;
+
+	struct target *target = get_target_from_connection(connection);
+	struct gdb_connection *gdb_connection = connection->priv;
+
+	LOG_TARGET_DEBUG(target, "{%d} sending packet: %.*s",
+		gdb_connection->unique_index, len, buf);
 }
 
 static int gdb_put_packet_inner(struct connection *connection,
@@ -1077,7 +1091,7 @@ static int gdb_new_connection(struct connection *connection)
 		 * This will cause an auto_probe to be invoked, which is either
 		 * a no-op or it will fail when the target isn't ready(e.g. not halted).
 		 */
-		for (unsigned int i = 0; i < flash_get_bank_count(); i++) {
+		for (unsigned int i = 0; i < flash_get_bank_count(NULL); i++) {
 			struct flash_bank *p;
 			p = get_flash_bank_by_num_noprobe(i);
 			if (p->target != target)
@@ -1532,42 +1546,40 @@ static int gdb_error(struct connection *connection, int retval)
 	return ERROR_OK;
 }
 
-static int gdb_read_memory_packet(struct connection *connection,
-		char const *packet, int packet_size)
+static int parse_packet_addr_len(char const *packet, uint64_t *addr, uint32_t *len)
 {
-	struct target *target = get_available_target_from_connection(connection);
 	char *separator;
-	uint64_t addr = 0;
-	uint32_t len = 0;
-
-	uint8_t *buffer;
-	char *hex_buffer;
-
-	int retval = ERROR_OK;
 
 	/* skip command character */
 	packet++;
 
-	addr = strtoull(packet, &separator, 16);
+	*addr = strtoull(packet, &separator, 16);
 
 	if (*separator != ',') {
 		LOG_ERROR("incomplete read memory packet received, dropping connection");
 		return ERROR_SERVER_REMOTE_CLOSED;
 	}
 
-	len = strtoul(separator + 1, NULL, 16);
-
-	if (!len) {
+	errno = 0;
+	long signed_len = strtol(separator + 1, NULL, 16);
+	if (errno == ERANGE || signed_len < 0 || (unsigned long)signed_len > UINT32_MAX) {
 		LOG_WARNING("invalid read memory packet received (len == 0)");
-		gdb_put_packet(connection, "", 0);
-		return ERROR_OK;
+		return ERROR_GDB_INVALID_PACKET_LEN;
 	}
 
-	buffer = malloc(len);
+	*len = (uint32_t)signed_len;
+
+	return ERROR_OK;
+}
+
+static int gdb_read_memory(struct connection *connection,
+		uint8_t *buffer, uint64_t addr, uint32_t len)
+{
+	struct target *target = get_available_target_from_connection(connection);
 
 	LOG_DEBUG("addr: 0x%16.16" PRIx64 ", len: 0x%8.8" PRIx32, addr, len);
 
-	retval = ERROR_NOT_IMPLEMENTED;
+	int retval = ERROR_NOT_IMPLEMENTED;
 	if (target->rtos)
 		retval = rtos_read_buffer(target, addr, len, buffer);
 	if (retval == ERROR_NOT_IMPLEMENTED)
@@ -1591,8 +1603,44 @@ static int gdb_read_memory_packet(struct connection *connection,
 		retval = ERROR_OK;
 	}
 
+	return retval;
+}
+
+static int gdb_read_memory_packet(struct connection *connection,
+		char const *packet, int packet_size)
+{
+	uint64_t addr;
+	uint32_t len;
+
+	uint8_t *buffer;
+	char *hex_buffer;
+
+	int retval = parse_packet_addr_len(packet, &addr, &len);
+
+	if (retval == ERROR_GDB_INVALID_PACKET_LEN) {
+		gdb_put_packet(connection, "", 0);
+		return ERROR_OK;
+	}
+	if (retval != ERROR_OK)
+		return retval;
+
+	buffer = malloc(len);
+	if (!buffer) {
+		LOG_ERROR("Unable to allocate memory");
+		gdb_send_error(connection, 01);
+		return ERROR_OK;
+	}
+
+	retval = gdb_read_memory(connection, buffer, addr, len);
+
 	if (retval == ERROR_OK) {
 		hex_buffer = malloc(len * 2 + 1);
+		if (!hex_buffer) {
+			LOG_ERROR("Unable to allocate memory for hex buffer");
+			gdb_send_error(connection, 01);
+			free(buffer);
+			return ERROR_OK;
+		}
 
 		size_t pkt_len = hexify(hex_buffer, buffer, len, len * 2 + 1);
 
@@ -1602,6 +1650,81 @@ static int gdb_read_memory_packet(struct connection *connection,
 	} else
 		retval = gdb_error(connection, retval);
 
+	free(buffer);
+
+	return retval;
+}
+
+static size_t escape_binary_data(const uint8_t *data, char *out, size_t data_len)
+{
+	assert(out);
+
+	size_t out_pos = 1;
+	out[0] = 'b';
+
+	for (size_t i = 0; i < data_len; ++i) {
+		uint8_t c = data[i];
+		/* See the logic for escaping binary data here:
+		 * https://sourceware.org/gdb/current/onlinedocs/gdb.html/Overview.html#Binary-Data */
+		if (c == 0x23 || c == 0x24 || c == 0x7d || c == 0x2a) {
+			out[out_pos++] = 0x7d;
+			out[out_pos++] = c ^ 0x20;
+		} else {
+			out[out_pos++] = c;
+		}
+	}
+
+	return out_pos;
+}
+
+static int gdb_read_memory_packet_binary(struct connection *connection,
+		char const *packet, int packet_size)
+{
+	uint64_t addr;
+	uint32_t len;
+
+	int retval = parse_packet_addr_len(packet, &addr, &len);
+
+	if (retval == ERROR_GDB_INVALID_PACKET_LEN) {
+		gdb_put_packet(connection, "", 0);
+		return ERROR_OK;
+	}
+	if (retval != ERROR_OK)
+		return retval;
+
+	uint8_t *buffer = malloc(len);
+	if (!buffer) {
+		LOG_ERROR("Unable to allocate memory");
+		gdb_send_error(connection, 01);
+		return ERROR_OK;
+	}
+
+	retval = gdb_read_memory(connection, buffer, addr, len);
+	if (retval != ERROR_OK) {
+		retval = gdb_error(connection, retval);
+		goto cleanup;
+	}
+
+	/* len * 2 : each byte may need escaping → 2 bytes max per input byte
+	* +1 : for 'b' prefix
+	* +1 : for null terminator */
+	char *out_buffer = malloc(len * 2 + 1 + 1);
+	if (!out_buffer) {
+		LOG_ERROR("Unable to allocate memory for output buffer");
+		gdb_send_error(connection, 01);
+		goto cleanup;
+	}
+	size_t pkt_len = escape_binary_data(buffer, out_buffer, len);
+	if (pkt_len < len || INT_MAX <= pkt_len) {
+		LOG_ERROR("Escape binary data failed: invalid output length %zu "
+				"(input: %" PRIu32 ", max: %d)", pkt_len, len, INT_MAX);
+		gdb_send_error(connection, ERANGE);
+	} else {
+		retval = gdb_put_packet(connection, out_buffer, pkt_len);
+	}
+
+	free(out_buffer);
+cleanup:
 	free(buffer);
 
 	return retval;
@@ -1879,11 +2002,9 @@ static int gdb_breakpoint_watchpoint_packet(struct connection *connection,
 /* print out a string and allocate more space as needed,
  * mainly used for XML at this point
  */
-static __attribute__ ((format (PRINTF_ATTRIBUTE_FORMAT, 5, 6))) void xml_printf(int *retval,
-		char **xml, int *pos, int *size, const char *fmt, ...)
+static __attribute__ ((format (PRINTF_ATTRIBUTE_FORMAT, 4, 5))) int xml_printf(char **xml,
+		int *pos, int *size, const char *fmt, ...)
 {
-	if (*retval != ERROR_OK)
-		return;
 	int first = 1;
 
 	for (;; ) {
@@ -1896,8 +2017,8 @@ static __attribute__ ((format (PRINTF_ATTRIBUTE_FORMAT, 5, 6))) void xml_printf(
 			*xml = realloc(*xml, *size);
 			if (!*xml) {
 				free(t);
-				*retval = ERROR_SERVER_REMOTE_CLOSED;
-				return;
+				LOG_ERROR("Out of memory");
+				return ERROR_FAIL;
 			}
 		}
 
@@ -1908,11 +2029,66 @@ static __attribute__ ((format (PRINTF_ATTRIBUTE_FORMAT, 5, 6))) void xml_printf(
 		va_end(ap);
 		if ((ret > 0) && ((ret + 1) < *size - *pos)) {
 			*pos += ret;
-			return;
+			return ERROR_OK;
 		}
 		/* there was just enough or not enough space, allocate more. */
 		first = 0;
 	}
+}
+
+/* Escape the XML reserved characters and replace every byte that is not
+ * printable ASCII with '?'.
+ *
+ * Strings taken from target memory (e.g. RTOS thread names) or from the
+ * configuration must not be able to produce a malformed XML document: GDB
+ * discards such a document in its entirety, not just the offending element.
+ *
+ * On success the escaped string is returned in *out and must be freed by the
+ * caller. On failure *out is set to NULL.
+ */
+static int xml_escape_string(const char *str, char **out)
+{
+	/* Worst case every character expands to "&quot;" or "&apos;". */
+	*out = malloc(strlen(str) * 6 + 1);
+	if (!*out) {
+		LOG_ERROR("Out of memory");
+		return ERROR_FAIL;
+	}
+
+	char *o = *out;
+	for (const char *i = str; *i; i++) {
+		const char *esc;
+
+		switch (*i) {
+		case '&':
+			esc = "&amp;";
+			break;
+		case '<':
+			esc = "&lt;";
+			break;
+		case '>':
+			esc = "&gt;";
+			break;
+		case '"':
+			esc = "&quot;";
+			break;
+		case '\'':
+			esc = "&apos;";
+			break;
+		default:
+			/* Anything outside printable ASCII, including control
+			 * characters and non-ASCII bytes, is not guaranteed to
+			 * be valid XML character data. */
+			*o++ = (*i >= 0x20 && *i < 0x7f) ? *i : '?';
+			continue;
+		}
+
+		while (*esc)
+			*o++ = *esc++;
+	}
+	*o = '\0';
+
+	return ERROR_OK;
 }
 
 static int decode_xfer_read(char const *buf, char **annex, int *ofs, unsigned int *len)
@@ -2000,7 +2176,8 @@ static int gdb_memory_map(struct connection *connection,
 	int size = 0;
 	int pos = 0;
 	int retval = ERROR_OK;
-	struct flash_bank **banks;
+	struct flash_bank **banks = NULL;
+	char *t = NULL;
 	int offset;
 	int length;
 	char *separator;
@@ -2013,24 +2190,28 @@ static int gdb_memory_map(struct connection *connection,
 	offset = strtoul(packet, &separator, 16);
 	length = strtoul(separator + 1, &separator, 16);
 
-	xml_printf(&retval, &xml, &pos, &size, "<memory-map>\n");
+	retval = xml_printf(&xml, &pos, &size, "<memory-map>\n");
+	if (retval != ERROR_OK)
+		goto error;
 
 	/* Sort banks in ascending order.  We need to report non-flash
 	 * memory as ram (or rather read/write) by default for GDB, since
 	 * it has no concept of non-cacheable read/write memory (i/o etc).
 	 */
-	banks = malloc(sizeof(struct flash_bank *)*flash_get_bank_count());
+	banks = malloc(sizeof(struct flash_bank *) * flash_get_bank_count(target));
+	if (!banks) {
+		LOG_ERROR("Out of memory");
+		retval = ERROR_FAIL;
+		goto error;
+	}
 
-	for (unsigned int i = 0; i < flash_get_bank_count(); i++) {
+	for (unsigned int i = 0; i < flash_get_bank_count(NULL); i++) {
 		p = get_flash_bank_by_num_noprobe(i);
 		if (p->target != target)
 			continue;
 		retval = get_flash_bank_by_num(i, &p);
-		if (retval != ERROR_OK) {
-			free(banks);
-			gdb_error(connection, retval);
-			return retval;
-		}
+		if (retval != ERROR_OK)
+			goto error;
 		banks[target_flash_banks++] = p;
 	}
 
@@ -2045,25 +2226,32 @@ static int gdb_memory_map(struct connection *connection,
 		
 		target_addr_t extended_base = extend_address_for_gdb(target, p->base);
 
-		if (ram_start < extended_base)
-			xml_printf(&retval, &xml, &pos, &size,
+		if (ram_start < extended_base) {
+			retval = xml_printf(&xml, &pos, &size,
 				"<memory type=\"ram\" start=\"" TARGET_ADDR_FMT "\" "
 				"length=\"" TARGET_ADDR_FMT "\"/>\n",
 				ram_start, extended_base - ram_start);
+			if (retval != ERROR_OK)
+				goto error;
+		}
 
 		if (p->read_only) {
-			xml_printf(&retval, &xml, &pos, &size,
+			retval = xml_printf(&xml, &pos, &size,
 				"<memory type=\"rom\" start=\"" TARGET_ADDR_FMT "\" "
 				"length=\"0x%x\"/>\n",
 				p->base, p->size);
+			if (retval != ERROR_OK)
+				goto error;
 		} else {
 			if (p->num_sectors == 0) {
-				xml_printf(&retval, &xml, &pos, &size,
+				retval = xml_printf(&xml, &pos, &size,
 					"<memory type=\"flash\" "
 						"start=\"" TARGET_ADDR_FMT "\" "
 						"length=\"0x%x\">"
 						"<property name=\"blocksize\">0x%x</property>\n"
 					"</memory>\n", p->base, p->size, p->size);
+				if (retval != ERROR_OK)
+					goto error;
 			}
 
 			/* Report adjacent groups of same-size sectors.  So for
@@ -2084,10 +2272,12 @@ static int gdb_memory_map(struct connection *connection,
 					}
 					target_addr_t start;
 					start = p->base + p->sectors[j].offset;
-					xml_printf(&retval, &xml, &pos, &size,
+					retval = xml_printf(&xml, &pos, &size,
 						"<memory type=\"flash\" "
 						"start=\"" TARGET_ADDR_FMT "\" ",
 						start);
+					if (retval != ERROR_OK)
+						goto error;
 					sector_size = p->sectors[j].size;
 					group_len = sector_size;
 				} else {
@@ -2103,13 +2293,15 @@ static int gdb_memory_map(struct connection *connection,
 						&& p->sectors[j + 1].offset + p->sectors[j + 1].size <= p->size)
 					continue;
 
-				xml_printf(&retval, &xml, &pos, &size,
+				retval = xml_printf(&xml, &pos, &size,
 					"length=\"0x%x\">\n"
 					"<property name=\"blocksize\">"
 					"0x%x</property>\n"
 					"</memory>\n",
 					group_len,
 					sector_size);
+				if (retval != ERROR_OK)
+					goto error;
 				sector_size = 0;
 			}
 		}
@@ -2117,28 +2309,33 @@ static int gdb_memory_map(struct connection *connection,
 		ram_start = extended_base + p->size;
 	}
 
-	if (ram_start != 0)
-		xml_printf(&retval, &xml, &pos, &size,
+	if (ram_start != 0) {
+		retval = xml_printf(&xml, &pos, &size,
 			"<memory type=\"ram\" start=\"" TARGET_ADDR_FMT "\" "
 			"length=\"" TARGET_ADDR_FMT "\"/>\n",
 			ram_start, extend_address_for_gdb(target, target_address_max(target)) - ram_start + 1);
+		if (retval != ERROR_OK)
+			goto error;
+	}
 	/* ELSE a flash chip could be at the very end of the address space, in
 	 * which case ram_start will be precisely 0 */
 
 	free(banks);
+	banks = NULL;
 
-	xml_printf(&retval, &xml, &pos, &size, "</memory-map>\n");
-
-	if (retval != ERROR_OK) {
-		free(xml);
-		gdb_error(connection, retval);
-		return retval;
-	}
+	retval = xml_printf(&xml, &pos, &size, "</memory-map>\n");
+	if (retval != ERROR_OK)
+		goto error;
 
 	if (offset + length > pos)
 		length = pos - offset;
 
-	char *t = malloc(length + 1);
+	t = malloc(length + 1);
+	if (!t) {
+		LOG_ERROR("Out of memory");
+		retval = ERROR_FAIL;
+		goto error;
+	}
 	t[0] = 'l';
 	memcpy(t + 1, xml + offset, length);
 	gdb_put_packet(connection, t, length + 1);
@@ -2146,6 +2343,12 @@ static int gdb_memory_map(struct connection *connection,
 	free(t);
 	free(xml);
 	return ERROR_OK;
+
+error:
+	free(banks);
+	free(xml);
+	gdb_error(connection, retval);
+	return retval;
 }
 
 static const char *gdb_get_reg_type_name(enum reg_type type)
@@ -2223,21 +2426,36 @@ static int gdb_generate_reg_type_description(struct target *target,
 		char const **arch_defined_types_list[], int *num_arch_defined_types)
 {
 	int retval = ERROR_OK;
+	char *id = NULL;
+	char *name = NULL;
+	char *type_id = NULL;
 
 	if (type->type_class == REG_TYPE_CLASS_VECTOR) {
 		struct reg_data_type *data_type = type->reg_type_vector->type;
 		if (data_type->type == REG_TYPE_ARCH_DEFINED) {
 			if (lookup_add_arch_defined_types(arch_defined_types_list, data_type->id,
-							num_arch_defined_types))
-				gdb_generate_reg_type_description(target, tdesc, pos, size, data_type,
+							num_arch_defined_types)) {
+				retval = gdb_generate_reg_type_description(target, tdesc, pos, size, data_type,
 								arch_defined_types_list,
 								num_arch_defined_types);
+				if (retval != ERROR_OK)
+					goto error;
+			}
 		}
 		/* <vector id="id" type="type" count="count"/> */
-		xml_printf(&retval, tdesc, pos, size,
+		retval = xml_escape_string(type->id, &id);
+		if (retval != ERROR_OK)
+			goto error;
+
+		retval = xml_escape_string(type->reg_type_vector->type->id, &type_id);
+		if (retval != ERROR_OK)
+			goto error;
+
+		retval = xml_printf(tdesc, pos, size,
 				"<vector id=\"%s\" type=\"%s\" count=\"%" PRIu32 "\"/>\n",
-				type->id, type->reg_type_vector->type->id,
-				type->reg_type_vector->count);
+				id, type_id, type->reg_type_vector->count);
+		if (retval != ERROR_OK)
+			goto error;
 
 	} else if (type->type_class == REG_TYPE_CLASS_UNION) {
 		struct reg_data_type_union_field *field;
@@ -2246,10 +2464,13 @@ static int gdb_generate_reg_type_description(struct target *target,
 			struct reg_data_type *data_type = field->type;
 			if (data_type->type == REG_TYPE_ARCH_DEFINED) {
 				if (lookup_add_arch_defined_types(arch_defined_types_list, data_type->id,
-								num_arch_defined_types))
-					gdb_generate_reg_type_description(target, tdesc, pos, size, data_type,
+								num_arch_defined_types)) {
+					retval = gdb_generate_reg_type_description(target, tdesc, pos, size, data_type,
 									arch_defined_types_list,
 									num_arch_defined_types);
+					if (retval != ERROR_OK)
+						goto error;
+				}
 			}
 
 			field = field->next;
@@ -2257,21 +2478,44 @@ static int gdb_generate_reg_type_description(struct target *target,
 		/* <union id="id">
 		 *  <field name="name" type="type"/> ...
 		 * </union> */
-		xml_printf(&retval, tdesc, pos, size,
+		retval = xml_escape_string(type->id, &id);
+		if (retval != ERROR_OK)
+			goto error;
+
+		retval = xml_printf(tdesc, pos, size,
 				"<union id=\"%s\">\n",
-				type->id);
+				id);
+		if (retval != ERROR_OK)
+			goto error;
 
 		field = type->reg_type_union->fields;
 		while (field) {
-			xml_printf(&retval, tdesc, pos, size,
+			retval = xml_escape_string(field->name, &name);
+			if (retval != ERROR_OK)
+				goto error;
+
+			retval = xml_escape_string(field->type->id, &type_id);
+			if (retval != ERROR_OK)
+				goto error;
+
+			retval = xml_printf(tdesc, pos, size,
 					"<field name=\"%s\" type=\"%s\"/>\n",
-					field->name, field->type->id);
+					name, type_id);
+			if (retval != ERROR_OK)
+				goto error;
+
+			free(name);
+			name = NULL;
+			free(type_id);
+			type_id = NULL;
 
 			field = field->next;
 		}
 
-		xml_printf(&retval, tdesc, pos, size,
+		retval = xml_printf(tdesc, pos, size,
 				"</union>\n");
+		if (retval != ERROR_OK)
+			goto error;
 
 	} else if (type->type_class == REG_TYPE_CLASS_STRUCT) {
 		struct reg_data_type_struct_field *field;
@@ -2281,14 +2525,30 @@ static int gdb_generate_reg_type_description(struct target *target,
 			/* <struct id="id" size="size">
 			 *  <field name="name" start="start" end="end"/> ...
 			 * </struct> */
-			xml_printf(&retval, tdesc, pos, size,
+			retval = xml_escape_string(type->id, &id);
+			if (retval != ERROR_OK)
+				goto error;
+
+			retval = xml_printf(tdesc, pos, size,
 					"<struct id=\"%s\" size=\"%" PRIu32 "\">\n",
-					type->id, type->reg_type_struct->size);
+					id, type->reg_type_struct->size);
+			if (retval != ERROR_OK)
+				goto error;
+
 			while (field) {
-				xml_printf(&retval, tdesc, pos, size,
+				retval = xml_escape_string(field->name, &name);
+				if (retval != ERROR_OK)
+					goto error;
+
+				retval = xml_printf(tdesc, pos, size,
 						"<field name=\"%s\" start=\"%" PRIu32 "\" end=\"%" PRIu32 "\" type=\"%s\" />\n",
-						field->name, field->bitfield->start, field->bitfield->end,
+						name, field->bitfield->start, field->bitfield->end,
 						gdb_get_reg_type_name(field->bitfield->type));
+				if (retval != ERROR_OK)
+					goto error;
+
+				free(name);
+				name = NULL;
 
 				field = field->next;
 			}
@@ -2297,56 +2557,105 @@ static int gdb_generate_reg_type_description(struct target *target,
 				struct reg_data_type *data_type = field->type;
 				if (data_type->type == REG_TYPE_ARCH_DEFINED) {
 					if (lookup_add_arch_defined_types(arch_defined_types_list, data_type->id,
-									num_arch_defined_types))
-						gdb_generate_reg_type_description(target, tdesc, pos, size, data_type,
+									num_arch_defined_types)) {
+						retval = gdb_generate_reg_type_description(target, tdesc, pos, size, data_type,
 										arch_defined_types_list,
 										num_arch_defined_types);
+						if (retval != ERROR_OK)
+							goto error;
+					}
 				}
 			}
 
 			/* <struct id="id">
 			 *  <field name="name" type="type"/> ...
 			 * </struct> */
-			xml_printf(&retval, tdesc, pos, size,
+			retval = xml_escape_string(type->id, &id);
+			if (retval != ERROR_OK)
+				goto error;
+
+			retval = xml_printf(tdesc, pos, size,
 					"<struct id=\"%s\">\n",
-					type->id);
+					id);
+			if (retval != ERROR_OK)
+				goto error;
+
 			while (field) {
-				xml_printf(&retval, tdesc, pos, size,
+				retval = xml_escape_string(field->name, &name);
+				if (retval != ERROR_OK)
+					goto error;
+
+				retval = xml_escape_string(field->type->id, &type_id);
+				if (retval != ERROR_OK)
+					goto error;
+
+				retval = xml_printf(tdesc, pos, size,
 						"<field name=\"%s\" type=\"%s\"/>\n",
-						field->name, field->type->id);
+						name, type_id);
+				if (retval != ERROR_OK)
+					goto error;
+
+				free(name);
+				name = NULL;
+				free(type_id);
+				type_id = NULL;
 
 				field = field->next;
 			}
 		}
 
-		xml_printf(&retval, tdesc, pos, size,
+		retval = xml_printf(tdesc, pos, size,
 				"</struct>\n");
+		if (retval != ERROR_OK)
+			goto error;
 
 	} else if (type->type_class == REG_TYPE_CLASS_FLAGS) {
 		/* <flags id="id" size="size">
 		 *  <field name="name" start="start" end="end"/> ...
 		 * </flags> */
-		xml_printf(&retval, tdesc, pos, size,
+		retval = xml_escape_string(type->id, &id);
+		if (retval != ERROR_OK)
+			goto error;
+
+		retval = xml_printf(tdesc, pos, size,
 				"<flags id=\"%s\" size=\"%" PRIu32 "\">\n",
-				type->id, type->reg_type_flags->size);
+				id, type->reg_type_flags->size);
+		if (retval != ERROR_OK)
+			goto error;
 
 		struct reg_data_type_flags_field *field;
 		field = type->reg_type_flags->fields;
 		while (field) {
-			xml_printf(&retval, tdesc, pos, size,
+			retval = xml_escape_string(field->name, &name);
+			if (retval != ERROR_OK)
+				goto error;
+
+			retval = xml_printf(tdesc, pos, size,
 					"<field name=\"%s\" start=\"%" PRIu32 "\" end=\"%" PRIu32 "\" type=\"%s\" />\n",
-					field->name, field->bitfield->start, field->bitfield->end,
+					name, field->bitfield->start, field->bitfield->end,
 					gdb_get_reg_type_name(field->bitfield->type));
+			if (retval != ERROR_OK)
+				goto error;
+
+			free(name);
+			name = NULL;
 
 			field = field->next;
 		}
 
-		xml_printf(&retval, tdesc, pos, size,
+		retval = xml_printf(tdesc, pos, size,
 				"</flags>\n");
+		if (retval != ERROR_OK)
+			goto error;
 
 	}
 
-	return ERROR_OK;
+error:
+	free(id);
+	free(name);
+	free(type_id);
+
+	return retval;
 }
 
 /* Get a list of available target registers features. feature_list must
@@ -2514,8 +2823,13 @@ static int gdb_generate_target_description(struct target *target, char **tdesc_o
 	int reg_list_size;
 	char const *architecture;
 	char const **features = NULL;
+	char const **arch_defined_types = NULL;
 	int feature_list_size = 0;
 	char *tdesc = NULL;
+	char *feature_name = NULL;
+	char *reg_name = NULL;
+	char *reg_type = NULL;
+	char *reg_group = NULL;
 	int pos = 0;
 	int size = 0;
 
@@ -2546,27 +2860,46 @@ static int gdb_generate_target_description(struct target *target, char **tdesc_o
 	/* If we found some features associated with registers, create sections */
 	int current_feature = 0;
 
-	xml_printf(&retval, &tdesc, &pos, &size,
+	retval = xml_printf(&tdesc, &pos, &size,
 			"<?xml version=\"1.0\"?>\n"
 			"<!DOCTYPE target SYSTEM \"gdb-target.dtd\">\n"
 			"<target version=\"1.0\">\n");
+	if (retval != ERROR_OK)
+		goto error;
 
 	/* generate architecture element if supported by target */
 	architecture = target_get_gdb_arch(target);
-	if (architecture)
-		xml_printf(&retval, &tdesc, &pos, &size,
+	if (architecture) {
+		retval = xml_printf(&tdesc, &pos, &size,
 				"<architecture>%s</architecture>\n", architecture);
+		if (retval != ERROR_OK)
+			goto error;
+	}
 
 	/* generate target description according to register list */
 	if (features) {
 		while (features[current_feature]) {
-			char const **arch_defined_types = NULL;
 			int num_arch_defined_types = 0;
 
 			arch_defined_types = calloc(1, sizeof(char *));
-			xml_printf(&retval, &tdesc, &pos, &size,
+			if (!arch_defined_types) {
+				LOG_ERROR("Out of memory");
+				retval = ERROR_FAIL;
+				goto error;
+			}
+
+			retval = xml_escape_string(features[current_feature], &feature_name);
+			if (retval != ERROR_OK)
+				goto error;
+
+			retval = xml_printf(&tdesc, &pos, &size,
 					"<feature name=\"%s\">\n",
-					features[current_feature]);
+					feature_name);
+			if (retval != ERROR_OK)
+				goto error;
+
+			free(feature_name);
+			feature_name = NULL;
 
 			int i;
 			for (i = 0; i < reg_list_size; i++) {
@@ -2583,11 +2916,14 @@ static int gdb_generate_target_description(struct target *target, char **tdesc_o
 						/* generate <type... first, if there are architecture-defined types. */
 						if (lookup_add_arch_defined_types(&arch_defined_types,
 										reg_list[i]->reg_data_type->id,
-										&num_arch_defined_types))
-							gdb_generate_reg_type_description(target, &tdesc, &pos, &size,
+										&num_arch_defined_types)) {
+							retval = gdb_generate_reg_type_description(target, &tdesc, &pos, &size,
 											reg_list[i]->reg_data_type,
 											&arch_defined_types,
 											&num_arch_defined_types);
+							if (retval != ERROR_OK)
+								goto error;
+						}
 
 						type_str = reg_list[i]->reg_data_type->id;
 					} else {
@@ -2600,44 +2936,90 @@ static int gdb_generate_target_description(struct target *target, char **tdesc_o
 					type_str = "int";
 				}
 
-				xml_printf(&retval, &tdesc, &pos, &size,
-						"<reg name=\"%s\"", reg_list[i]->name);
-				xml_printf(&retval, &tdesc, &pos, &size,
+				retval = xml_escape_string(reg_list[i]->name, &reg_name);
+				if (retval != ERROR_OK)
+					goto error;
+
+				retval = xml_escape_string(type_str, &reg_type);
+				if (retval != ERROR_OK)
+					goto error;
+
+				retval = xml_printf(&tdesc, &pos, &size,
+						"<reg name=\"%s\"", reg_name);
+				if (retval != ERROR_OK)
+					goto error;
+
+				retval = xml_printf(&tdesc, &pos, &size,
 						" bitsize=\"%" PRIu32 "\"", reg_list[i]->size);
-				xml_printf(&retval, &tdesc, &pos, &size,
+				if (retval != ERROR_OK)
+					goto error;
+
+				retval = xml_printf(&tdesc, &pos, &size,
 						" regnum=\"%" PRIu32 "\"", reg_list[i]->number);
+				if (retval != ERROR_OK)
+					goto error;
+
 				if (reg_list[i]->caller_save)
-					xml_printf(&retval, &tdesc, &pos, &size,
+					retval = xml_printf(&tdesc, &pos, &size,
 							" save-restore=\"yes\"");
 				else
-					xml_printf(&retval, &tdesc, &pos, &size,
+					retval = xml_printf(&tdesc, &pos, &size,
 							" save-restore=\"no\"");
+				if (retval != ERROR_OK)
+					goto error;
 
-				xml_printf(&retval, &tdesc, &pos, &size,
-						" type=\"%s\"", type_str);
+				retval = xml_printf(&tdesc, &pos, &size,
+						" type=\"%s\"", reg_type);
+				if (retval != ERROR_OK)
+					goto error;
 
-				if (reg_list[i]->group)
-					xml_printf(&retval, &tdesc, &pos, &size,
-							" group=\"%s\"", reg_list[i]->group);
+				free(reg_name);
+				reg_name = NULL;
+				free(reg_type);
+				reg_type = NULL;
 
-				xml_printf(&retval, &tdesc, &pos, &size,
+				if (reg_list[i]->group) {
+					retval = xml_escape_string(reg_list[i]->group, &reg_group);
+					if (retval != ERROR_OK)
+						goto error;
+
+					retval = xml_printf(&tdesc, &pos, &size,
+							" group=\"%s\"", reg_group);
+					if (retval != ERROR_OK)
+						goto error;
+
+					free(reg_group);
+					reg_group = NULL;
+				}
+
+				retval = xml_printf(&tdesc, &pos, &size,
 						"/>\n");
+				if (retval != ERROR_OK)
+					goto error;
 			}
 
-			xml_printf(&retval, &tdesc, &pos, &size,
+			retval = xml_printf(&tdesc, &pos, &size,
 					"</feature>\n");
+			if (retval != ERROR_OK)
+				goto error;
 
 			current_feature++;
 			free(arch_defined_types);
+			arch_defined_types = NULL;
 		}
 	}
 
-	xml_printf(&retval, &tdesc, &pos, &size,
+	retval = xml_printf(&tdesc, &pos, &size,
 			"</target>\n");
 
 error:
 	free(features);
 	free(reg_list);
+	free(arch_defined_types);
+	free(feature_name);
+	free(reg_name);
+	free(reg_type);
+	free(reg_group);
 
 	if (retval == ERROR_OK)
 		*tdesc_out = tdesc;
@@ -2751,12 +3133,16 @@ static int gdb_generate_thread_list(struct target *target, char **thread_list_ou
 	struct rtos *rtos = target->rtos;
 	int retval = ERROR_OK;
 	char *thread_list = NULL;
+	char *name = NULL;
+	char *extra_info = NULL;
 	int pos = 0;
 	int size = 0;
 
-	xml_printf(&retval, &thread_list, &pos, &size,
+	retval = xml_printf(&thread_list, &pos, &size,
 		   "<?xml version=\"1.0\"?>\n"
 		   "<threads>\n");
+	if (retval != ERROR_OK)
+		goto error;
 
 	if (rtos) {
 		for (int i = 0; i < rtos->thread_count; i++) {
@@ -2765,34 +3151,68 @@ static int gdb_generate_thread_list(struct target *target, char **thread_list_ou
 			if (!thread_detail->exists)
 				continue;
 
-			if (thread_detail->thread_name_str)
-				xml_printf(&retval, &thread_list, &pos, &size,
-					   "<thread id=\"%" PRIx64 "\" name=\"%s\">",
-					   thread_detail->threadid,
-					   thread_detail->thread_name_str);
-			else
-				xml_printf(&retval, &thread_list, &pos, &size,
-					   "<thread id=\"%" PRIx64 "\">", thread_detail->threadid);
-
-			if (thread_detail->thread_name_str)
-				xml_printf(&retval, &thread_list, &pos, &size,
-					   "Name: %s", thread_detail->thread_name_str);
-
-			if (thread_detail->extra_info_str) {
-				if (thread_detail->thread_name_str)
-					xml_printf(&retval, &thread_list, &pos, &size,
-						   ", ");
-				xml_printf(&retval, &thread_list, &pos, &size,
-					   "%s", thread_detail->extra_info_str);
+			/* The strings below are read from the target, so they
+			 * must be escaped before being put in the XML. */
+			if (thread_detail->thread_name_str) {
+				retval = xml_escape_string(thread_detail->thread_name_str, &name);
+				if (retval != ERROR_OK)
+					goto error;
 			}
 
-			xml_printf(&retval, &thread_list, &pos, &size,
+			if (thread_detail->extra_info_str) {
+				retval = xml_escape_string(thread_detail->extra_info_str, &extra_info);
+				if (retval != ERROR_OK)
+					goto error;
+			}
+
+			if (name)
+				retval = xml_printf(&thread_list, &pos, &size,
+					   "<thread id=\"%" PRIx64 "\" name=\"%s\">",
+					   thread_detail->threadid, name);
+			else
+				retval = xml_printf(&thread_list, &pos, &size,
+					   "<thread id=\"%" PRIx64 "\">", thread_detail->threadid);
+			if (retval != ERROR_OK)
+				goto error;
+
+			if (name) {
+				retval = xml_printf(&thread_list, &pos, &size,
+					   "Name: %s", name);
+				if (retval != ERROR_OK)
+					goto error;
+			}
+
+			if (extra_info) {
+				if (name) {
+					retval = xml_printf(&thread_list, &pos, &size,
+						   ", ");
+					if (retval != ERROR_OK)
+						goto error;
+				}
+				retval = xml_printf(&thread_list, &pos, &size,
+					   "%s", extra_info);
+				if (retval != ERROR_OK)
+					goto error;
+			}
+
+			free(name);
+			name = NULL;
+			free(extra_info);
+			extra_info = NULL;
+
+			retval = xml_printf(&thread_list, &pos, &size,
 				   "</thread>\n");
+			if (retval != ERROR_OK)
+				goto error;
 		}
 	}
 
-	xml_printf(&retval, &thread_list, &pos, &size,
+	retval = xml_printf(&thread_list, &pos, &size,
 		   "</threads>\n");
+
+error:
+	free(name);
+	free(extra_info);
 
 	if (retval == ERROR_OK)
 		*thread_list_out = thread_list;
@@ -2884,7 +3304,6 @@ static int gdb_query_packet(struct connection *connection,
 			cmd_ctx->current_target_override = saved_target_override;
 
 			current_gdb_connection = NULL;
-			target_call_timer_callbacks_now();
 			gdb_connection->output_flag = GDB_OUTPUT_NO;
 			free(cmd);
 			if (retval == JIM_RETURN)
@@ -2898,6 +3317,9 @@ static int gdb_query_packet(struct connection *connection,
 			} else {
 				retmsg = strdup(cretmsg);
 			}
+
+			target_call_timer_callbacks_now();
+
 			if (!retmsg)
 				return ERROR_GDB_BUFFER_TOO_SMALL;
 
@@ -2985,14 +3407,19 @@ static int gdb_query_packet(struct connection *connection,
 			gdb_target_desc_supported = false;
 		}
 
-		xml_printf(&retval,
-			&buffer,
+		retval = xml_printf(&buffer,
 			&pos,
 			&size,
-			"PacketSize=%x;qXfer:memory-map:read%c;qXfer:features:read%c;qXfer:threads:read+;QStartNoAckMode+;vContSupported+",
+			"PacketSize=%x;"
+			"QStartNoAckMode+;"
+			"binary-upload+;"
+			"qXfer:features:read%c;"
+			"qXfer:memory-map:read%c;"
+			"qXfer:threads:read+;"
+			"vContSupported+",
 			GDB_BUFFER_SIZE,
-			(gdb_use_memory_map && (flash_get_bank_count() > 0)) ? '+' : '-',
-			gdb_target_desc_supported ? '+' : '-');
+			gdb_target_desc_supported ? '+' : '-',
+			(gdb_use_memory_map && (flash_get_bank_count(target) > 0)) ? '+' : '-');
 
 		if (retval != ERROR_OK) {
 			gdb_send_error(connection, 01);
@@ -3004,7 +3431,7 @@ static int gdb_query_packet(struct connection *connection,
 
 		return ERROR_OK;
 	} else if ((strncmp(packet, "qXfer:memory-map:read::", 23) == 0)
-		   && (flash_get_bank_count() > 0))
+		   && (flash_get_bank_count(target) > 0))
 		return gdb_memory_map(connection, packet, packet_size);
 	else if (strncmp(packet, "qXfer:features:read:", 20) == 0) {
 		char *xml = NULL;
@@ -3442,13 +3869,17 @@ static int gdb_v_packet(struct connection *connection,
     	}
     	
 		result = flash_erase_address_range(target,
-				false, addr, length);
+				false, addr, length,  true /* skip_banks_without_erase */);
 		/* perform any target specific operations after the erase */
 		target_call_event_callbacks(target,
 			TARGET_EVENT_GDB_FLASH_ERASE_END);
 
-		/* perform erase */
-		if (result != ERROR_OK) {
+		/* Perform erase.
+		 * If the driver does not support erase, we silently ignore it.
+		 * This is expected for non-flash NVM which does not require an erase
+		 * operation before programming.
+		 */
+		if (result != ERROR_OK && result != ERROR_FLASH_OPER_UNSUPPORTED) {
 			/* GDB doesn't evaluate the actual error number returned,
 			 * treat a failed erase as an I/O error
 			 */
@@ -3786,6 +4217,11 @@ static int gdb_input_inner(struct connection *connection)
 					retval = gdb_write_memory_binary_packet(connection, packet, packet_size);
 					gdb_con->output_flag = GDB_OUTPUT_NO;
 					break;
+				case 'x':
+					gdb_con->output_flag = GDB_OUTPUT_NOTIF;
+					retval = gdb_read_memory_packet_binary(connection, packet, packet_size);
+					gdb_con->output_flag = GDB_OUTPUT_NO;
+					break;
 				case 'k':
 					if (gdb_con->extended_protocol) {
 						gdb_con->attached = false;
@@ -3924,6 +4360,7 @@ static void gdb_async_notif(struct connection *connection)
 	LOG_DEBUG("sending packet '%s'", buf);
 #endif
 
+	gdb_log_outgoing_async_notif(connection, buf, len);
 	gdb_write(connection, buf, len);
 }
 
@@ -3948,6 +4385,20 @@ static void gdb_keep_client_alive(struct connection *connection)
 	}
 }
 
+static COMMAND_HELPER(gdb_service_info, const struct service *service)
+{
+	struct gdb_service *gdb_service = service->priv;
+
+	char *cmd_name = tcl_escape_alloc(CMD_CTX->interp, gdb_service->target->cmd_name);
+	if (!cmd_name) {
+		LOG_ERROR("Unable to escape Tcl string");
+		return ERROR_FAIL;
+	}
+	command_print(cmd, "    target %s", cmd_name);
+	free(cmd_name);
+	return ERROR_OK;
+}
+
 static const struct service_driver gdb_service_driver = {
 	.name = "gdb",
 	.new_connection_during_keep_alive_handler = NULL,
@@ -3955,6 +4406,7 @@ static const struct service_driver gdb_service_driver = {
 	.input_handler = gdb_input,
 	.connection_closed_handler = gdb_connection_closed,
 	.keep_client_alive_handler = gdb_keep_client_alive,
+	.service_info_handler = gdb_service_info,
 };
 
 static int gdb_target_start(struct target *target, const char *port)

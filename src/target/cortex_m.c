@@ -25,7 +25,6 @@
 #include "target_request.h"
 #include "target_type.h"
 #include "arm_adi_v5.h"
-#include "arm_disassembler.h"
 #include "register.h"
 #include "arm_opcodes.h"
 #include "arm_semihosting.h"
@@ -1640,6 +1639,10 @@ static int cortex_m_step(struct target *target, bool current,
 					do {
 						retval = cortex_m_read_dhcsr_atomic_sticky(target);
 						if (retval != ERROR_OK) {
+							/* do not leak the temporary breakpoint */
+							if (!breakpoint)
+								breakpoint_remove(target, pc_value);
+							register_cache_invalidate(armv7m->arm.core_cache);
 							target->state = TARGET_UNKNOWN;
 							return retval;
 						}
@@ -2078,13 +2081,12 @@ int cortex_m_set_breakpoint(struct target *target, struct breakpoint *breakpoint
 			return ERROR_FAIL;
 		}
 
-		while (comparator_list[fp_num].used && (fp_num < cortex_m->fp_num_code))
+		while (fp_num < cortex_m->fp_num_code && comparator_list[fp_num].used)
 			fp_num++;
 		if (fp_num >= cortex_m->fp_num_code) {
 			LOG_TARGET_ERROR(target, "Can not find free FPB Comparator!");
 			return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
 		}
-		breakpoint_hw_set(breakpoint, fp_num);
 		fpcr_value = breakpoint->address | 1;
 		if (cortex_m->fp_rev == 0) {
 			if (breakpoint->address > 0x1FFFFFFF) {
@@ -2099,13 +2101,13 @@ int cortex_m_set_breakpoint(struct target *target, struct breakpoint *breakpoint
 			LOG_TARGET_ERROR(target, "Unhandled Cortex-M Flash Patch Breakpoint architecture revision");
 			return ERROR_FAIL;
 		}
-		comparator_list[fp_num].used = true;
-		comparator_list[fp_num].fpcr_value = fpcr_value;
-		target_write_u32(target, comparator_list[fp_num].fpcr_address,
-			comparator_list[fp_num].fpcr_value);
-		LOG_TARGET_DEBUG(target, "fpc_num %i fpcr_value 0x%" PRIx32,
-			fp_num,
-			comparator_list[fp_num].fpcr_value);
+		retval = target_write_u32(target, comparator_list[fp_num].fpcr_address, fpcr_value);
+		if (retval != ERROR_OK) {
+			LOG_TARGET_ERROR(target, "Failed to write FPB comparator %u", fp_num);
+			return retval;
+		}
+		LOG_TARGET_DEBUG(target, "fpc_num %u fpcr_value 0x%" PRIx32,
+			fp_num, fpcr_value);
 		if (!cortex_m->fpb_enabled) {
 			LOG_TARGET_DEBUG(target, "FPB wasn't enabled, do it now");
 			retval = cortex_m_enable_fpb(target);
@@ -2116,6 +2118,9 @@ int cortex_m_set_breakpoint(struct target *target, struct breakpoint *breakpoint
 
 			cortex_m->fpb_enabled = true;
 		}
+		comparator_list[fp_num].used = true;
+		comparator_list[fp_num].fpcr_value = fpcr_value;
+		breakpoint_hw_set(breakpoint, fp_num);
 	} else if (breakpoint->type == BKPT_SOFT) {
 		uint8_t code[4];
 
@@ -2535,7 +2540,6 @@ void cortex_m_deinit_target(struct target *target)
 int cortex_m_profiling(struct target *target, uint32_t *samples,
 			      uint32_t max_num_samples, uint32_t *num_samples, uint32_t seconds)
 {
-	struct timeval timeout, now;
 	struct armv7m_common *armv7m = target_to_armv7m(target);
 	uint32_t reg_value;
 	int retval;
@@ -2550,8 +2554,7 @@ int cortex_m_profiling(struct target *target, uint32_t *samples,
 		return target_profiling_default(target, samples, max_num_samples, num_samples, seconds);
 	}
 
-	gettimeofday(&timeout, NULL);
-	timeval_add_time(&timeout, seconds, 0);
+	int64_t then = timeval_ms() + seconds * 1000LL;
 
 	LOG_TARGET_INFO(target, "Starting Cortex-M profiling. Sampling DWT_PCSR as fast as we can...");
 
@@ -2587,8 +2590,7 @@ int cortex_m_profiling(struct target *target, uint32_t *samples,
 		}
 
 
-		gettimeofday(&now, NULL);
-		if (sample_count >= max_num_samples || timeval_compare(&now, &timeout) > 0) {
+		if (sample_count >= max_num_samples || timeval_ms() > then) {
 			LOG_TARGET_INFO(target, "Profiling completed. %" PRIu32 " samples.", sample_count);
 			break;
 		}
@@ -2975,7 +2977,7 @@ int cortex_m_examine(struct target *target)
 			}
 		}
 
-		armv7m->debug_ap->memaccess_tck = 8;
+		dap_set_default_memaccess_tck(armv7m->debug_ap, 8);
 
 		retval = mem_ap_init(armv7m->debug_ap);
 		if (retval != ERROR_OK)
@@ -3362,6 +3364,15 @@ static int cortex_m_target_create(struct target *target)
 	return ERROR_OK;
 }
 
+int cortex_m_insn_set(struct command_invocation *cmd, struct target *target,
+	const char **insn_set)
+{
+	// string match in target/oocd_capstone.c
+	*insn_set = "cortexm";
+
+	return ERROR_OK;
+}
+
 /*--------------------------------------------------------------------------*/
 
 static int cortex_m_verify_pointer(struct command_invocation *cmd,
@@ -3656,7 +3667,6 @@ struct target_type cortexm_target = {
 	.checksum_memory = armv7m_checksum_memory,
 	.blank_check_memory = armv7m_blank_check_memory,
 
-	.run_algorithm = armv7m_run_algorithm,
 	.start_algorithm = armv7m_start_algorithm,
 	.wait_algorithm = armv7m_wait_algorithm,
 
@@ -3674,4 +3684,6 @@ struct target_type cortexm_target = {
 	.deinit_target = cortex_m_deinit_target,
 
 	.profiling = cortex_m_profiling,
+
+	.insn_set = cortex_m_insn_set,
 };
