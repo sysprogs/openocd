@@ -1,5 +1,5 @@
 <?xml version="1.0"?>
-<WorkspaceSnapshot xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<WorkspaceSnapshot xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <RootFolder>
     <Items>
       <Item xsi:type="ProjectReference">
@@ -9,4 +9,5 @@
       </Item>
     </Items>
   </RootFolder>
+  <SelectedConfiguration>Debug</SelectedConfiguration>
 </WorkspaceSnapshot>

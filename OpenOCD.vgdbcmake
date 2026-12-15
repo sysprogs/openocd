@@ -24,12 +24,7 @@
     <MainCMakeTarget>openocd</MainCMakeTarget>
     <MakeCommandTemplate>
       <SkipWhenRunningCommandList>false</SkipWhenRunningCommandList>
-      <RemoteHost>
-        <HostName>BuildMachine</HostName>
-        <Transport>BuiltinShortcut</Transport>
-      </RemoteHost>
-      <Command>$(VISUALGDB_DIR)/ninja.exe</Command>
-      <WorkingDirectory>$(BuildDir)</WorkingDirectory>
+      <Command>$(ToolchainNinja)</Command>
       <BackgroundMode xsi:nil="true" />
     </MakeCommandTemplate>
     <CMakeCommand>
