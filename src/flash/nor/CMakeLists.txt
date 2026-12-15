@@ -31,6 +31,7 @@ add_library(ocdflashnor
 	niietcm4.c
 	non_cfi.c
 	nrf5.c
+	nrf54.c
 	numicro.c
 	ocl.c
 	pic32mx.c
@@ -62,6 +63,10 @@ add_library(ocdflashnor
 	psoc5lp.c
 	msp432.c
 	max32xxx.c
+	max32xxx_qspi.c
+	am13e230x.c
+	pac55xx.c
+	stldr.c
 	esirisc_flash.c
 	aducm302x.c
 	atsame5.c
@@ -87,3 +92,4 @@ add_library(ocdflashnor
 	bl602.c
 	hpm_xpi.c
 	read_only.c)
+target_include_directories(ocdflashnor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
